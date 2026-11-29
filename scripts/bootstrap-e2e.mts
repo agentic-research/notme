@@ -54,10 +54,18 @@ const o = (await opts.json()) as { userId: string; options: { challenge: string 
 if (opts.status !== 200 || !o.claim) fail(`fresh authority did not offer a claim: ${opts.status} ${JSON.stringify(o)}`);
 ok("fresh authority offers a claim registration");
 
-const verify = await post("/auth/passkey/register/verify", {
-  userId: o.userId,
-  response: await auth.register(o.options.challenge),
-});
+// Carry the reservation cookie options set, as a browser would. Since
+// notme-a2e75d a claim is bound to the browser that reserved it, so a verify
+// without it is refused — correctly. This script omitted it and failed every
+// run from 2026-11-04 with "invalid, expired or already-used invite", the
+// constant body that refusal shares (notme-b567c9); the server was right.
+const reservation = /__Host-notme_registration=[^;,\s]+/.exec(opts.headers.get("set-cookie") ?? "")?.[0];
+if (!reservation) fail("register/options set no reservation cookie — a claim cannot be completed without one");
+const verify = await post(
+  "/auth/passkey/register/verify",
+  { userId: o.userId, response: await auth.register(o.options.challenge) },
+  { cookie: reservation },
+);
 const v = (await verify.json()) as { scopes: string[]; claim?: { code: string } };
 if (verify.status !== 200 || !v.claim?.code) fail(`registration produced no claim code: ${verify.status} ${JSON.stringify(v)}`);
 if (v.scopes.length !== 0) fail(`a claim must hold nothing before approval, got ${JSON.stringify(v.scopes)}`);
