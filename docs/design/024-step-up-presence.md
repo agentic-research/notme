@@ -1,6 +1,9 @@
 # ADR-024: Step-up presence is a certificate notme mints for one action
 
-**Status:** accepted (2026-11-09; owner: "These make sense I think")
+**Status:** accepted (2026-11-09; owner: "These make sense I think").
+Implemented: offline half (mint and `checkStepUp`) and the online flow, D9
+(`notme-d92ba1`). Not yet: `deploy/1` on top of it (`notme-bdeeb5`), Web
+Push delivery (mint-path §6 phase 4), and `passkey-up` (waits on sigpol, D6).
 **Beads:** `notme-070b21` (this decision); related: `notme-8eb592` (a human
 acceptor cannot sign DSSE), `notme-bdeeb5` (mint path phase 4: deploy
 approval from a phone), `notme-1b46a8` (issuance log)

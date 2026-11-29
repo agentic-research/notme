@@ -179,6 +179,26 @@ export function readApproval(
   }
 }
 
+/**
+ * A certificate's `.1.1` subject id (UTF8String), or null. For a tier this is
+ * the principal it was issued to — the human whose machine it is, and so the
+ * only person who may approve a step-up for one of its tasks (D9). Strict:
+ * anything but exactly one UTF8String is null, never a best-effort guess.
+ */
+export function certSubjectId(cert: ExtensionSource): string | null {
+  const ext = cert.getExtension(OID_SUBJECT);
+  if (!ext) return null;
+  const der = new Uint8Array(ext.value);
+  const t = tlv(der, 0, der.length);
+  if (!t || t.tag !== 0x0c || t.end !== der.length) return null;
+  try {
+    const v = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(der.subarray(t.start, t.end));
+    return v.length > 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 // ── Minting (D1, D3) ─────────────────────────────────────────────────────
 
 const STEP_UP = { name: "step-up", version: 1 } as const;

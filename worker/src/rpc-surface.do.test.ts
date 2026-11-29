@@ -445,7 +445,40 @@ describe("rpc.capability.isolation — RPC surface is an allow-list, not an acci
       // reason, published verbatim in epochs.json; a stub holder could
       // already revoke, the reason is bounded (200 chars, no control
       // characters, checked in the DO), and it adds no capability class.
-    ).toBe(69);
+      //
+      // 69 → 75: the step-up online flow (ADR-024 D9, notme-d92ba1) —
+      // startStepUp, getStepUp, stepUpAssertionOptions, approveStepUp,
+      // denyStepUp, collectStepUp. Reviewed against the one property step-up
+      // exists to carry: "a named human was present for this action".
+      //
+      // approveStepUp is the only one that mints, and it verifies everything
+      // itself rather than trusting the route: a user-verified WebAuthn
+      // assertion, from a credential registered to the request's approver,
+      // over stepUpChallenge(action). The root key it signs with is
+      // #private (notme-eedc9c) and mintStepUpCert is a library function,
+      // so a stub holder cannot mint a step-up/1 any other way. The bound:
+      // a step-up names the approver the tier names, and approving needs an
+      // assertion from a credential registered to that principal. A stub
+      // holder can mint a tier naming any principal (mintIssuingCa), but
+      // cannot produce an assertion for a human whose authenticator it does
+      // not hold — so it cannot certify that human's presence. Whether it
+      // could get a credential of its OWN registered is the registration
+      // gate's question (#admitRegistration), not this method's; if it can,
+      // what it gets says that principal was present, which is then true.
+      //
+      // startStepUp writes a row, but only after a chain to THIS root at the
+      // current epoch and a task-key proof verify, and under the DO's own
+      // per-network and global caps, which a stub holder bypassing the
+      // route's limiter still meets. getStepUp and stepUpAssertionOptions
+      // answer only for the principal the caller NAMES, and a stub holder
+      // can name any — so it can read pending actions' type and params and
+      // the approver's credential ids. Credential ids are not secret in
+      // WebAuthn; the params are the agent's own request. Strictly less
+      // than a full-CA stub already holds. denyStepUp can refuse any pending
+      // request: a denial of service against one request. collectStepUp
+      // needs the 32-byte device code, which only the requester holds, and
+      // returns a public certificate for a key only the requester holds.
+    ).toBe(75);
   });
 });
 

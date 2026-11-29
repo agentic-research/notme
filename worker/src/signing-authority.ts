@@ -610,6 +610,14 @@ export const TIER_ENROLMENT_CAP = 500; // pending + approved rows; storage-exhau
  * meets fair-share eviction in startTierEnrolment instead.
  */
 export const TIER_ENROLMENT_PER_SOURCE_CAP = 16;
+
+// Step-up requests (ADR-024 D9, notme-d92ba1). Same bounds as tier
+// enrolment and for the same reason: /step-up/request is unauthenticated
+// past the task-key proof and writes a row, so rows are pruned on every
+// start and capped globally and per network.
+export const STEP_UP_REQUEST_TTL_S = 300;
+export const STEP_UP_CAP = 500;
+export const STEP_UP_PER_SOURCE_CAP = 16;
 // A collect claim older than this is abandoned (its isolate was evicted
 // mid-mint) and may be reclaimed (notme-d06b7b). Far above any mint: the CT
 // path is bounded by its 2 s submission timeouts.
@@ -3410,6 +3418,446 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
     );
     const [c] = [...this.ctx.storage.sql.exec<{ n: number }>("SELECT changes() AS n")];
     return c.n === 1;
+  }
+
+  // ── Step-up presence, online (ADR-024 D9, notme-d92ba1) ─────────────────
+  //
+  // The tier device flow's shape with a fresh assertion over the ACTION: a
+  // task asks, the human whose machine it is approves one action with a
+  // user-verified passkey, notme mints a step-up/1 certificate for the task's
+  // own key. State lives here so the claim on a request is atomic and a
+  // request yields at most one certificate.
+  //
+  // Status: pending → minting → approved → delivered, or pending → denied.
+  // 'minting' is held only across the mint; a mint that throws hands the
+  // request back to 'pending' so the human can approve again.
+
+  #ensureStepUpSchema(): void {
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS step_up_requests (
+        device_code_hash   TEXT PRIMARY KEY,
+        user_code          TEXT NOT NULL UNIQUE,
+        action_type        TEXT NOT NULL,
+        action_params      TEXT NOT NULL,
+        action_nonce       TEXT NOT NULL,
+        task_id            TEXT NOT NULL,
+        requester_spki_sha256 TEXT NOT NULL,
+        task_cert_pem      TEXT NOT NULL,
+        task_identity      TEXT NOT NULL,
+        approver           TEXT NOT NULL,
+        status             TEXT NOT NULL,
+        mint_claim         TEXT,
+        cert_pem           TEXT,
+        assertion          TEXT,
+        approved_by_credential TEXT,
+        expires_at         INTEGER NOT NULL,
+        source             TEXT
+      )
+    `);
+  }
+
+  /** The stored action, rebuilt exactly as it was requested. */
+  #stepUpActionOf(row: {
+    action_type: string;
+    action_params: string;
+    action_nonce: string;
+    task_id: string;
+    requester_spki_sha256: string;
+  }): import("./step-up").StepUpAction {
+    const fromHex = (h: string) => Uint8Array.from(h.match(/../g)!.map((x) => parseInt(x, 16)));
+    return {
+      type: row.action_type,
+      params: JSON.parse(row.action_params) as Record<string, string>,
+      taskId: row.task_id,
+      requesterSpkiSha256: fromHex(row.requester_spki_sha256),
+      nonce: fromHex(row.action_nonce),
+    };
+  }
+
+  /**
+   * A task asks for one action to be approved. Verifies the task chain to
+   * this root at the CURRENT epoch, requires a `.1.9` task scope, and takes
+   * the task id and requester key hash from the certificate — never from the
+   * body. The proof is the task key's signature over
+   * stepUpRequestSigningInput(action), so only the holder of that key can
+   * put an approval request in front of a human. The approver is the tier's
+   * `.1.1` subject: the person whose machine it is.
+   */
+  async startStepUp(params: {
+    taskCertPem: string;
+    chainPems: string[];
+    action: unknown;
+    proof: string;
+    /** The caller's network bucket. Absent (internal callers) is "none". */
+    source?: string;
+  }): Promise<
+    | { ok: true; deviceCode: string; userCode: string; action: string; actionDigest: string; expiresIn: number }
+    | {
+        ok: false;
+        reason: "invalid_action" | "invalid_chain" | "not_a_task" | "invalid_proof" | "busy" | "source_busy";
+        detail?: string;
+      }
+  > {
+    this.#ensureStepUpSchema();
+    const su = await import("./step-up");
+    const parsed = su.parseStepUpActionInput(params.action);
+    if (!parsed.ok) return { ok: false, reason: "invalid_action", detail: parsed.reason };
+    if (
+      typeof params.taskCertPem !== "string" ||
+      !Array.isArray(params.chainPems) ||
+      params.chainPems.length !== 1 ||
+      typeof params.chainPems[0] !== "string"
+    ) {
+      return { ok: false, reason: "invalid_chain", detail: "task_cert and a one-tier chain are required" };
+    }
+
+    const { X509Certificate } = await import("@peculiar/x509");
+    const { verifyCertChain } = await import("./auth/verify-chain");
+    const { certTaskScope } = await import("./cert-authority");
+    let task: InstanceType<typeof X509Certificate>;
+    let tier: InstanceType<typeof X509Certificate>;
+    let identity: string;
+    try {
+      const { epoch } = await this.getAuthorityState();
+      const v = await verifyCertChain(params.taskCertPem, params.chainPems, await this.getCACertificatePem(), epoch);
+      identity = v.identity;
+      task = new X509Certificate(params.taskCertPem);
+      tier = new X509Certificate(params.chainPems[0]!);
+    } catch (err) {
+      return { ok: false, reason: "invalid_chain", detail: String((err as Error).message ?? err) };
+    }
+    const scope = certTaskScope(task);
+    if (!scope) return { ok: false, reason: "not_a_task", detail: "the certificate carries no .1.9 task scope" };
+    const approver = su.certSubjectId(tier);
+    if (!approver) return { ok: false, reason: "invalid_chain", detail: "the tier names no principal (.1.1)" };
+
+    const spki = new Uint8Array((await crypto.subtle.exportKey("spki", await task.publicKey.export())) as ArrayBuffer);
+    const requesterSpkiSha256 = new Uint8Array(await crypto.subtle.digest("SHA-256", spki));
+    const action: import("./step-up").StepUpAction = {
+      type: parsed.type,
+      params: parsed.params,
+      taskId: scope.task,
+      requesterSpkiSha256,
+      nonce: parsed.nonce,
+    };
+    const taskKey = await task.publicKey.export();
+    if (taskKey.algorithm.name !== "Ed25519") {
+      return { ok: false, reason: "not_a_task", detail: "a step-up is for a task SIGNING certificate (Ed25519)" };
+    }
+    const { verifyEd25519PopProof } = await import("./auth/pop");
+    if (!(await verifyEd25519PopProof(await su.stepUpRequestSigningInput(action), taskKey, params.proof))) {
+      return { ok: false, reason: "invalid_proof" };
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM step_up_requests WHERE expires_at <= ? AND status IN ('pending', 'minting', 'denied')", now);
+    const source = typeof params.source === "string" && params.source ? params.source.slice(0, 128) : "none";
+    const [{ mine }] = [
+      ...sql.exec<{ mine: number }>(
+        "SELECT COUNT(*) AS mine FROM step_up_requests WHERE status = 'pending' AND source IS ?",
+        source,
+      ),
+    ];
+    if (mine >= STEP_UP_PER_SOURCE_CAP) return { ok: false, reason: "source_busy" };
+    const [{ n }] = [...sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM step_up_requests WHERE status = 'pending'")];
+    if (n >= STEP_UP_CAP) return { ok: false, reason: "busy" };
+
+    const deviceCode = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const deviceCodeHash = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(deviceCode))));
+    const userCode = randomUserCode();
+    sql.exec(
+      `INSERT INTO step_up_requests
+         (device_code_hash, user_code, action_type, action_params, action_nonce, task_id,
+          requester_spki_sha256, task_cert_pem, task_identity, approver, status, expires_at, source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      deviceCodeHash,
+      userCode,
+      action.type,
+      JSON.stringify(action.params),
+      hex(action.nonce),
+      action.taskId,
+      hex(requesterSpkiSha256),
+      params.taskCertPem,
+      identity,
+      approver,
+      now + STEP_UP_REQUEST_TTL_S,
+      source,
+    );
+    return {
+      ok: true,
+      deviceCode,
+      userCode,
+      action: b64url(su.actionCanonical(action)),
+      actionDigest: await su.actionDigest(action),
+      expiresIn: STEP_UP_REQUEST_TTL_S,
+    };
+  }
+
+  /**
+   * What the approval page shows — to the APPROVER only. Anyone else gets
+   * null, the same answer as a code that does not exist, so a signed-in
+   * stranger cannot learn which codes are live or what other people's agents
+   * are asking to do.
+   */
+  async getStepUp(userCode: string, principalId: string): Promise<
+    | {
+        type: string;
+        params: Record<string, string>;
+        taskId: string;
+        taskIdentity: string;
+        status: string;
+        expiresAt: number;
+        actionDigest: string;
+      }
+    | null
+  > {
+    this.#ensureStepUpSchema();
+    const row = this.ctx.storage.sql
+      .exec("SELECT * FROM step_up_requests WHERE user_code = ?", userCode)
+      .toArray()[0] as Record<string, any> | undefined;
+    if (!row || row.approver !== principalId) return null;
+    const { actionDigest } = await import("./step-up");
+    return {
+      type: row.action_type,
+      params: JSON.parse(row.action_params),
+      taskId: row.task_id,
+      taskIdentity: row.task_identity,
+      status: row.status,
+      expiresAt: row.expires_at,
+      actionDigest: await actionDigest(this.#stepUpActionOf(row as any)),
+    };
+  }
+
+  /**
+   * WebAuthn request options for approving one step-up. The challenge IS
+   * stepUpChallenge(action), so the assertion that answers it signs this
+   * action and no other (D2); user verification is REQUIRED (D5); and only
+   * the approver's own credentials are offered.
+   */
+  async stepUpAssertionOptions(params: { userCode: string; principalId: string; rpId: string }): Promise<
+    { ok: true; options: any } | { ok: false; reason: "not_found" | "expired" | "not_pending" | "no_credential" }
+  > {
+    this.#ensureStepUpSchema();
+    const row = this.ctx.storage.sql
+      .exec("SELECT * FROM step_up_requests WHERE user_code = ?", params.userCode)
+      .toArray()[0] as Record<string, any> | undefined;
+    if (!row || row.approver !== params.principalId) return { ok: false, reason: "not_found" };
+    if (row.expires_at <= Math.floor(Date.now() / 1000)) return { ok: false, reason: "expired" };
+    if (row.status !== "pending") return { ok: false, reason: "not_pending" };
+    const { ensurePasskeySchema } = await import("./auth/passkey");
+    ensurePasskeySchema(this.ctx.storage.sql);
+    const creds = this.ctx.storage.sql
+      .exec("SELECT credential_id FROM passkey_credentials WHERE user_id = ?", row.approver)
+      .toArray() as Array<{ credential_id: string }>;
+    if (creds.length === 0) return { ok: false, reason: "no_credential" };
+    const { stepUpChallenge } = await import("./step-up");
+    const { generateAuthenticationOptions } = await import("@simplewebauthn/server");
+    const options = await generateAuthenticationOptions({
+      rpID: params.rpId,
+      challenge: new Uint8Array(await stepUpChallenge(this.#stepUpActionOf(row as any))),
+      userVerification: "required",
+      allowCredentials: creds.map((c) => ({ id: c.credential_id })),
+      timeout: 120_000,
+    });
+    return { ok: true, options };
+  }
+
+  /**
+   * The approver approves, with a user-verified assertion over this action's
+   * challenge. Everything is checked HERE, not in the route: the request is
+   * pending and unexpired, the session principal is the approver, the
+   * credential is the approver's, and the assertion verifies against
+   * stepUpChallenge(action) with UV required.
+   *
+   * Then the request is CLAIMED ('minting', compare-and-swap on the claim
+   * id) and the step-up/1 certificate is minted through #mintLogged, the
+   * path every online mint takes: key and epoch re-checked before each
+   * signature, CT-logged when CT_LOG is bound. A mint that throws hands the
+   * claim back to 'pending'. Only one approval per request ever mints.
+   */
+  async approveStepUp(params: {
+    userCode: string;
+    principalId: string;
+    response: unknown;
+    rpId: string;
+    origin: string;
+  }): Promise<
+    | { ok: true; serial: string }
+    | {
+        ok: false;
+        reason: "not_found" | "expired" | "not_pending" | "wrong_credential" | "assertion_failed";
+      }
+  > {
+    this.#ensureStepUpSchema();
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec("SELECT * FROM step_up_requests WHERE user_code = ?", params.userCode).toArray()[0] as
+      | Record<string, any>
+      | undefined;
+    if (!row || row.approver !== params.principalId) return { ok: false, reason: "not_found" };
+    if (row.expires_at <= Math.floor(Date.now() / 1000)) return { ok: false, reason: "expired" };
+    if (row.status !== "pending") return { ok: false, reason: "not_pending" };
+
+    const response = params.response as { id?: unknown } | null;
+    if (!response || typeof response !== "object" || typeof response.id !== "string") {
+      return { ok: false, reason: "assertion_failed" };
+    }
+    const { ensurePasskeySchema } = await import("./auth/passkey");
+    ensurePasskeySchema(sql);
+    const cred = sql
+      .exec(
+        "SELECT credential_id, user_id, public_key, counter FROM passkey_credentials WHERE credential_id = ?",
+        response.id,
+      )
+      .toArray()[0] as { credential_id: string; user_id: string; public_key: string; counter: number } | undefined;
+    // A credential that is not the approver's is refused even if its
+    // assertion would verify: the approver is who must be present.
+    if (!cred || cred.user_id !== row.approver) return { ok: false, reason: "wrong_credential" };
+
+    const action = this.#stepUpActionOf(row as any);
+    const su = await import("./step-up");
+    const expectedChallenge = b64url(await su.stepUpChallenge(action));
+    const { verifyAuthenticationResponse } = await import("@simplewebauthn/server");
+    let assertedAt: Date;
+    try {
+      const v = await verifyAuthenticationResponse({
+        response: params.response as any,
+        expectedChallenge,
+        expectedOrigin: params.origin,
+        expectedRPID: params.rpId,
+        credential: {
+          id: cred.credential_id,
+          publicKey: Uint8Array.from(atob(cred.public_key), (c) => c.charCodeAt(0)),
+          counter: cred.counter,
+        },
+        // D5. The library defaults to true; pinned so the intent survives a
+        // default changing under us.
+        requireUserVerification: true,
+      });
+      if (!v.verified) return { ok: false, reason: "assertion_failed" };
+      sql.exec(
+        "UPDATE passkey_credentials SET counter = ?, last_used_at = datetime('now') WHERE credential_id = ?",
+        v.authenticationInfo.newCounter,
+        cred.credential_id,
+      );
+      assertedAt = new Date(Math.floor(Date.now() / 1000) * 1000);
+    } catch {
+      return { ok: false, reason: "assertion_failed" };
+    }
+
+    // CLAIM, as a compare-and-swap: exactly one approval sees changes() = 1
+    // and mints. Today the 'pending' read above already refuses a second
+    // approval, because nothing between it and here does I/O that lets the
+    // DO deliver another request (measured: removing the CAS survives the
+    // concurrent test). The CAS is what still holds if that ever changes.
+    const claim = b64url(crypto.getRandomValues(new Uint8Array(16)));
+    sql.exec(
+      "UPDATE step_up_requests SET status = 'minting', mint_claim = ? WHERE user_code = ? AND status = 'pending' AND expires_at > ?",
+      claim,
+      params.userCode,
+      Math.floor(Date.now() / 1000),
+    );
+    const [claimed] = [...sql.exec<{ n: number }>("SELECT changes() AS n")];
+    if (claimed.n !== 1) return { ok: false, reason: "not_pending" };
+
+    let certPem: string;
+    try {
+      certPem = await this.#withMintRetry(async (cap) => {
+        const root = await this.#rootForMint();
+        const notBefore = new Date(Math.floor(Date.now() / 1000) * 1000);
+        return this.#mintLogged({
+          pin: { serial: randomSerialHex(), notBefore, notAfter: new Date(notBefore.getTime() + 300_000) },
+          mint: (pin, ct) =>
+            su.mintStepUpCert(cap.signingKey, row.task_cert_pem, {
+              action,
+              approval: { approver: row.approver, method: "passkey-uv", assertedAt },
+              epoch: cap.epoch,
+              issuerName: root.subject,
+              ...(pin ? { pin } : {}),
+              extraExtensions: ct(0),
+            }),
+          pems: (pem) => [pem],
+          issuerPem: root.ctPem,
+          captured: cap,
+        });
+      });
+    } catch (err) {
+      // Nothing was delivered and the human's intent stands: hand the claim
+      // back so approving again mints. Only OUR claim.
+      sql.exec(
+        "UPDATE step_up_requests SET status = 'pending', mint_claim = NULL WHERE user_code = ? AND status = 'minting' AND mint_claim = ?",
+        params.userCode,
+        claim,
+      );
+      throw err;
+    }
+
+    const { X509Certificate } = await import("@peculiar/x509");
+    const serial = new X509Certificate(certPem).serialNumber;
+    // D7 audit: the assertion is kept on the row with the certificate.
+    sql.exec(
+      `UPDATE step_up_requests
+          SET status = 'approved', cert_pem = ?, assertion = ?, approved_by_credential = ?, mint_claim = NULL
+        WHERE user_code = ? AND status = 'minting' AND mint_claim = ?`,
+      certPem,
+      JSON.stringify(params.response),
+      cred.credential_id,
+      params.userCode,
+      claim,
+    );
+    return { ok: true, serial };
+  }
+
+  /** The approver says no. Pending only; the agent's next poll is access_denied. */
+  async denyStepUp(params: { userCode: string; principalId: string }): Promise<
+    { ok: true } | { ok: false; reason: "not_found" | "not_pending" }
+  > {
+    this.#ensureStepUpSchema();
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec("SELECT approver FROM step_up_requests WHERE user_code = ?", params.userCode).toArray()[0] as
+      | { approver: string }
+      | undefined;
+    if (!row || row.approver !== params.principalId) return { ok: false, reason: "not_found" };
+    sql.exec(
+      "UPDATE step_up_requests SET status = 'denied' WHERE user_code = ? AND status = 'pending'",
+      params.userCode,
+    );
+    const [c] = [...sql.exec<{ n: number }>("SELECT changes() AS n")];
+    return c.n === 1 ? { ok: true } : { ok: false, reason: "not_pending" };
+  }
+
+  /**
+   * The agent collects, RFC 8628 §3.5 style. No proof is needed: the
+   * certificate certifies the task's own key and is useless without it (D3).
+   * Delivered once — the device code is spent after — because a verifier
+   * guarding a non-idempotent action treats the serial as spent (D8), and a
+   * second copy is a second chance to present it.
+   */
+  async collectStepUp(params: { deviceCode: string }): Promise<
+    | { ok: true; certificate: string }
+    | { ok: false; reason: "authorization_pending" | "access_denied" | "expired_token" | "invalid_grant" }
+  > {
+    this.#ensureStepUpSchema();
+    if (typeof params.deviceCode !== "string" || params.deviceCode.length === 0) {
+      return { ok: false, reason: "invalid_grant" };
+    }
+    const sql = this.ctx.storage.sql;
+    const h = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(params.deviceCode))));
+    const row = sql.exec("SELECT status, expires_at, cert_pem FROM step_up_requests WHERE device_code_hash = ?", h)
+      .toArray()[0] as { status: string; expires_at: number; cert_pem: string | null } | undefined;
+    if (!row) return { ok: false, reason: "invalid_grant" };
+    if (row.status === "denied") return { ok: false, reason: "access_denied" };
+    if (row.status === "delivered") return { ok: false, reason: "invalid_grant" };
+    if (row.status === "approved" && row.cert_pem) {
+      // An approved certificate is delivered even past the request window:
+      // the human approved inside it, and the certificate carries its own
+      // short validity.
+      sql.exec("UPDATE step_up_requests SET status = 'delivered' WHERE device_code_hash = ? AND status = 'approved'", h);
+      const [c] = [...sql.exec<{ n: number }>("SELECT changes() AS n")];
+      return c.n === 1 ? { ok: true, certificate: row.cert_pem } : { ok: false, reason: "invalid_grant" };
+    }
+    if (row.expires_at <= Math.floor(Date.now() / 1000)) return { ok: false, reason: "expired_token" };
+    return { ok: false, reason: "authorization_pending" };
   }
 
   // ── Tier enrolment by device authorization (notme-486e8a) ──────────────

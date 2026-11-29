@@ -151,6 +151,21 @@ An invite is a bearer way in: whoever holds the token gets the scopes it names, 
 | 503 amplification | during a DO overload every uncached `.well-known` request is one more call on the object already refusing them (review M3) | **DECIDED (notme-a34dad)** — a DO-backed public document's 503 (or a builder that throws) is remembered per isolate and offered to the edge for 5 s, so an overload costs ≤1 call per document per isolate per 5 s. Only 503; consumers hold their own ≤300 s copies, so a 5 s gap is absorbed. Whether Cloudflare's Cache API stores a 503 is not relied on | `cache.negative-503` |
 | fallthrough proxy flood | any unmatched path on the authority host was proxied, unauthenticated and unlimited, through `VPC_AUTH` to signet on Fly (review M4) | **FIXED (notme-a34dad)** — closed by default: nothing notme ships calls a signet-only path here (signet's CI clients use `/cert/gha`; `/exchange-token` and `/api/cert/register` were de-advertised in 4a51a6d), so an unmatched path is the constant 404 with no tunnel call. An operator can list EXACT paths in `SIGNET_PASSTHROUGH_PATHS`; each is per-IP limited (`TOKEN_LIMITER`, `vpc-ip:`) before the tunnel | `vpc.passthrough.allowlist` |
 
+### 8b. step-up presence (POST /step-up/*, GET /step-up — ADR-024 D9)
+
+| threat | attack | defense | test |
+| ------ | ------ | ------- | ---- |
+| forged request | file an approval request for a task you do not hold | the request carries an Ed25519 proof by the TASK key over `"notme/step-up-request/v1\0" ‖ challenge`; task id and key hash are read from the verified certificate, never the body | `step-up.online.request` |
+| replayed request proof | reuse a captured proof to file a different action | the proof covers the action's challenge, so it is valid for exactly one action | `step-up.online.request` |
+| foreign chain | present a task under a tier this authority never issued | the chain is verified to THIS root at the CURRENT epoch before anything is stored | `step-up.online.request` |
+| wrong approver | a signed-in stranger views, approves or denies someone else's request | the approver is the tier's `.1.1` principal; anyone else gets the same 404 as a code that does not exist (no oracle for live codes) | `step-up.online.approver` |
+| borrowed credential | the approver's session presents an assertion from another user's authenticator | the credential must be registered to the approver, checked in the DO | `step-up.online.approver` |
+| presence without identity | approve with an authenticator that proved presence (UP) but not who (UV) | `userVerification: "required"` in the options and `requireUserVerification: true` at verify (D5) | `step-up.online.approver` |
+| tap-for-something-else | answer the approval with an assertion made for a login or another action | the WebAuthn challenge IS `stepUpChallenge(action)` (D2); an assertion over any other challenge does not verify | `step-up.online.flow` |
+| double issuance | approve twice, or collect twice | one approval per request (pending read + claim compare-and-swap); delivery spends the device code | `step-up.online.flow` |
+| injected page content | an agent puts markup in `params` to script the approver's page | every value is HTML-escaped and reaches the script only as a data attribute | `step-up.online.approver` |
+| request flood | open many requests to fill storage or a human's screen | route rate limit (`step-up-ip:`) and DO caps per network (16) and global (500), expired rows pruned on every start | `step-up.online.request` (per-network cap, with the route limiter unbound) |
+
 ### 9. credential vault — RETIRED, not a notme surface
 
 This section used to carry 17 threat rows and 5 test-file names for a

@@ -1487,6 +1487,114 @@ function enrolPageHtml(
 </html>`;
 }
 
+/**
+ * The step-up approval page (ADR-024 D9). Everything shown comes from the
+ * REQUESTING AGENT — type, params, task id — so every value is escaped and
+ * reaches the script only as a data attribute, never as script text. The
+ * user code is shown so the human can match it to what the agent printed:
+ * device flow's weakness is approving SOMEONE ELSE'S request.
+ */
+function stepUpPageHtml(
+  userCode: string,
+  r: { type: string; params: Record<string, string>; taskId: string; taskIdentity: string; status: string; actionDigest: string },
+): string {
+  const esc = (s: string) =>
+    s
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  const rows = Object.keys(r.params)
+    .sort()
+    .map((k) => `<tr><td>${esc(k)}</td><td><code>${esc(r.params[k]!)}</code></td></tr>`)
+    .join("\n      ");
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>approve an action — auth.notme.bot</title>
+  <style>
+    body { background:#1c1810; color:#e8dcc8; font-family:ui-monospace,monospace; max-width:560px; margin:10vh auto; padding:0 20px; line-height:1.6 }
+    code { color:#f0c674; word-break:break-all }
+    td { padding:2px 12px 2px 0; vertical-align:top }
+    button { margin:20px 12px 0 0; padding:10px 18px; font:inherit; background:#e8dcc8; color:#1c1810; border:0; cursor:pointer }
+    button.no { background:transparent; color:#e8dcc8; border:1px solid #9a8f7c }
+    .muted { color:#9a8f7c; font-size:.9em }
+  </style>
+</head>
+<body data-code="${esc(userCode)}">
+  <h1>Approve one action</h1>
+  <p>An agent running as <code>${esc(r.taskIdentity)}</code> is asking you to approve:</p>
+  <p>Action: <code>${esc(r.type)}</code></p>
+  <table>
+      ${rows || '<tr><td class="muted">(no parameters)</td></tr>'}
+  </table>
+  <p>Task: <code>${esc(r.taskId)}</code></p>
+  <p>Code: <code>${esc(userCode)}</code></p>
+  <p class="muted">Approve only if this code matches what the agent printed and you meant this action. Your passkey will ask you to verify yourself; the approval covers exactly this action, once.</p>
+  <p class="muted">Action digest: <code>${esc(r.actionDigest)}</code></p>
+  ${r.status === "pending" ? `<button id="approve">approve</button><button id="deny" class="no">deny</button>` : `<p>This request is already ${esc(r.status)}.</p>`}
+  <p id="out" class="muted"></p>
+  <script>
+    function fromB64u(s) {
+      s = s.replace(/-/g, '+').replace(/_/g, '/');
+      while (s.length % 4) s += '=';
+      return Uint8Array.from(atob(s), function (c) { return c.charCodeAt(0); });
+    }
+    function toB64u(buf) {
+      var b = new Uint8Array(buf), s = '';
+      for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+      return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+    var code = document.body.dataset.code;
+    var out = document.getElementById('out');
+    async function post(path, body) {
+      var res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      return { ok: res.ok, data: await res.json().catch(function () { return {}; }) };
+    }
+    var a = document.getElementById('approve');
+    if (a) a.addEventListener('click', async function () {
+      a.disabled = true;
+      try {
+        var o = await post('/step-up/options', { user_code: code });
+        if (!o.ok) { out.textContent = o.data.error || 'failed'; a.disabled = false; return; }
+        var opts = o.data.options;
+        var cred = await navigator.credentials.get({ publicKey: {
+          challenge: fromB64u(opts.challenge),
+          rpId: opts.rpId,
+          timeout: opts.timeout,
+          userVerification: opts.userVerification,
+          allowCredentials: (opts.allowCredentials || []).map(function (c) { return { type: 'public-key', id: fromB64u(c.id) }; })
+        } });
+        var r = await post('/step-up/approve', { user_code: code, response: {
+          id: cred.id, rawId: toB64u(cred.rawId), type: cred.type, clientExtensionResults: {},
+          response: {
+            clientDataJSON: toB64u(cred.response.clientDataJSON),
+            authenticatorData: toB64u(cred.response.authenticatorData),
+            signature: toB64u(cred.response.signature),
+            userHandle: cred.response.userHandle ? toB64u(cred.response.userHandle) : undefined
+          }
+        } });
+        out.textContent = r.ok ? 'Approved. The agent will collect its certificate.' : (r.data.error || 'failed');
+        if (!r.ok) a.disabled = false;
+      } catch (e) {
+        out.textContent = 'cancelled';
+        a.disabled = false;
+      }
+    });
+    var d = document.getElementById('deny');
+    if (d) d.addEventListener('click', async function () {
+      d.disabled = true;
+      var r = await post('/step-up/deny', { user_code: code });
+      out.textContent = r.ok ? 'Denied.' : (r.data.error || 'failed');
+    });
+  </script>
+</body>
+</html>`;
+}
+
 function authorizePageHtml(
   redirectUri: string,
   audience: string,
@@ -3419,6 +3527,171 @@ export default {
       // Here the machine holds the key and the device code, and the human
       // approves a short user code in a passkey session after comparing the
       // key fingerprint shown on both screens (RFC 8628 shape).
+
+      // ── Step-up presence (ADR-024 D9, notme-d92ba1) ──────────────────────
+      //
+      // A task asks; the human whose machine it is approves ONE action with a
+      // user-verified passkey; the task collects a step-up/1 certificate for
+      // its own key. The DO checks everything that matters (chain, proof,
+      // approver, assertion); these routes parse, authenticate the human and
+      // map reasons to statuses.
+      const stepUpRp = () => {
+        const siteUrl = env.SIGNET_AUTHORITY_URL || env.SITE_URL || "https://auth.notme.bot";
+        return { rpId: new URL(siteUrl).hostname, origin: siteUrl };
+      };
+      const USER_CODE = /^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/;
+      const stepUpBody = async <T,>(): Promise<Partial<T>> => {
+        try {
+          return (await request.json()) as Partial<T>;
+        } catch {
+          return {};
+        }
+      };
+      // Explicitly typed: inferring through the DO stub's RPC types recurses
+      // past the compiler's depth limit.
+      type StepUpSession =
+        | { error: Response; authority?: undefined; principalId?: undefined }
+        | { error?: undefined; authority: any; principalId: string };
+      const stepUpSession = async (): Promise<StepUpSession> => {
+        const cookie = parseCookie(request.headers.get("cookie") || "", "notme_session");
+        if (!cookie) return { error: jsonErr("session_required", 401) };
+        const authority: any = authorityStub(env);
+        const sc = await checkSession(env, authority, cookie);
+        if (sc.limited) return { error: rateLimitedResponse() };
+        if (!sc.session) return { error: jsonErr("invalid_session", 401) };
+        return { authority, principalId: sc.session.principalId };
+      };
+
+      // POST /step-up/request — the agent. Unauthenticated past the task-key
+      // proof, and row-writing, so limited before the DO like tier enrolment.
+      if (pathname === "/step-up/request" && request.method === "POST") {
+        const ip = request.headers.get("cf-connecting-ip");
+        if (env.CERT_LIMITER) {
+          const { success } = await env.CERT_LIMITER.limit({ key: `step-up-ip:${clientIpBucket(ip)}` });
+          if (!success) return jsonErr("rate_limited", 429);
+        }
+        const body = await stepUpBody<{ task_cert: string; chain: string[]; action: unknown; proof: string }>();
+        const authority = authorityStub(env);
+        const r = await authority.startStepUp({
+          taskCertPem: typeof body.task_cert === "string" ? body.task_cert : "",
+          chainPems: Array.isArray(body.chain) ? body.chain : [],
+          action: body.action,
+          proof: typeof body.proof === "string" ? body.proof : "",
+          source: clientNetworkBucket(ip),
+        });
+        if (!r.ok) {
+          if (r.reason === "invalid_proof") return jsonErr("invalid_proof", 401);
+          if (r.reason === "source_busy") return jsonErr("too many pending step-ups from your network — retry shortly", 429);
+          if (r.reason === "busy") return jsonErr("too many pending step-ups — retry shortly", 503);
+          return jsonErr(`${r.reason}${r.detail ? `: ${r.detail}` : ""}`, 400);
+        }
+        const origin = new URL(request.url).origin;
+        return Response.json({
+          device_code: r.deviceCode,
+          user_code: r.userCode,
+          verification_uri: `${origin}/step-up?code=${r.userCode}`,
+          action: r.action,
+          action_digest: r.actionDigest,
+          expires_in: r.expiresIn,
+          interval: 5,
+        });
+      }
+
+      // GET /step-up?code= — the approver's page. Not the approver, or no such
+      // code: the same 404, so it is not an oracle for which codes are live.
+      if (pathname === "/step-up" && request.method === "GET") {
+        const code = (new URL(request.url).searchParams.get("code") || "").toUpperCase();
+        const cookie = parseCookie(request.headers.get("cookie") || "", "notme_session");
+        const authority = authorityStub(env);
+        const sc = cookie ? await checkSession(env, authority, cookie) : null;
+        if (sc?.limited) return rateLimitedResponse();
+        if (!sc?.session) {
+          return Response.redirect(
+            `${authorityUrl}/login?return_to=${encodeURIComponent(`/step-up?code=${code}`)}`,
+            302,
+          );
+        }
+        if (!USER_CODE.test(code)) return jsonErr("malformed step-up code", 400);
+        const r = await authority.getStepUp(code, sc.session.principalId);
+        if (!r) return jsonErr("no such step-up — it may have expired", 404);
+        return new Response(stepUpPageHtml(code, r), {
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+          },
+        });
+      }
+
+      // POST /step-up/options — WebAuthn options whose challenge IS the action.
+      if (pathname === "/step-up/options" && request.method === "POST") {
+        const s = await stepUpSession();
+        if (s.error) return s.error;
+        const body = await stepUpBody<{ user_code: string }>();
+        const userCode = typeof body.user_code === "string" ? body.user_code.toUpperCase() : "";
+        if (!USER_CODE.test(userCode)) return jsonErr("malformed step-up code", 400);
+        const r = await s.authority.stepUpAssertionOptions({
+          userCode,
+          principalId: s.principalId,
+          rpId: stepUpRp().rpId,
+        });
+        if (!r.ok) {
+          if (r.reason === "not_found") return jsonErr("no such step-up", 404);
+          if (r.reason === "no_credential") return jsonErr("no passkey to approve with — register one first", 409);
+          return jsonErr(r.reason === "expired" ? "step-up expired" : "step-up already decided", 409);
+        }
+        return Response.json({ options: r.options });
+      }
+
+      // POST /step-up/approve — the assertion, verified in the DO.
+      if (pathname === "/step-up/approve" && request.method === "POST") {
+        const s = await stepUpSession();
+        if (s.error) return s.error;
+        const body = await stepUpBody<{ user_code: string; response: unknown }>();
+        const userCode = typeof body.user_code === "string" ? body.user_code.toUpperCase() : "";
+        if (!USER_CODE.test(userCode)) return jsonErr("malformed step-up code", 400);
+        const { rpId, origin } = stepUpRp();
+        const r = await s.authority.approveStepUp({
+          userCode,
+          principalId: s.principalId,
+          response: body.response,
+          rpId,
+          origin,
+        });
+        if (!r.ok) {
+          if (r.reason === "not_found") return jsonErr("no such step-up", 404);
+          if (r.reason === "wrong_credential" || r.reason === "assertion_failed") {
+            return jsonErr("the assertion did not verify for this action", 401);
+          }
+          return jsonErr(r.reason === "expired" ? "step-up expired" : "step-up already decided", 409);
+        }
+        return Response.json({ ok: true, serial: r.serial });
+      }
+
+      // POST /step-up/deny
+      if (pathname === "/step-up/deny" && request.method === "POST") {
+        const s = await stepUpSession();
+        if (s.error) return s.error;
+        const body = await stepUpBody<{ user_code: string }>();
+        const userCode = typeof body.user_code === "string" ? body.user_code.toUpperCase() : "";
+        if (!USER_CODE.test(userCode)) return jsonErr("malformed step-up code", 400);
+        const r = await s.authority.denyStepUp({ userCode, principalId: s.principalId });
+        if (!r.ok) {
+          return r.reason === "not_found" ? jsonErr("no such step-up", 404) : jsonErr("step-up already decided", 409);
+        }
+        return Response.json({ ok: true });
+      }
+
+      // POST /step-up/token — the agent collects; RFC 8628 §3.5 error names.
+      if (pathname === "/step-up/token" && request.method === "POST") {
+        const body = await stepUpBody<{ device_code: string }>();
+        const r = await authorityStub(env).collectStepUp({
+          deviceCode: typeof body.device_code === "string" ? body.device_code : "",
+        });
+        if (!r.ok) return Response.json({ error: r.reason }, { status: 400 });
+        return Response.json({ certificate: r.certificate });
+      }
 
       // POST /cert/issuing-ca/device — machine starts. Unauthenticated by
       // nature; it grants nothing until a human approves.

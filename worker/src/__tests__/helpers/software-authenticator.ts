@@ -167,13 +167,17 @@ export class SoftwareAuthenticator {
     };
   }
 
-  /** An AuthenticationResponseJSON — a real signature over the real challenge. */
-  async authenticate(challenge: string) {
+  /**
+   * An AuthenticationResponseJSON — a real signature over the real challenge.
+   * `uv: false` sets UP alone: an authenticator that proved presence but not
+   * WHO, which a UV-required ceremony must refuse (ADR-024 D5).
+   */
+  async authenticate(challenge: string, opts: { uv?: boolean } = {}) {
     this.#counter += 1;
     const clientDataJSON = te.encode(JSON.stringify({
       type: "webauthn.get", challenge, origin: this.origin, crossOrigin: false,
     }));
-    const authData = await this.#authData(0x05, false); // UP | UV
+    const authData = await this.#authData(opts.uv === false ? 0x01 : 0x05, false); // UP [| UV]
     const toSign = concat(authData, await sha256(clientDataJSON));
     const raw = new Uint8Array(
       await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, this.#keys.privateKey, toSign),
