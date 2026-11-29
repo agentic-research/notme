@@ -193,7 +193,22 @@ const STEP_UP_TTL_MS = 300_000;
 export async function mintStepUpCert(
   rootPrivateKey: CryptoKey,
   taskSigningCertPem: string,
-  opts: { action: StepUpAction; approval: Approval; epoch: number; issuerName?: string; ttlMs?: number },
+  opts: {
+    action: StepUpAction;
+    approval: Approval;
+    epoch: number;
+    issuerName?: string;
+    ttlMs?: number;
+    /**
+     * Serial and validity fixed in advance, so a CT precertificate and its
+     * final certificate differ only in the CT extension (the online mint,
+     * D9). Overrides `ttlMs`; a pin longer than step-up/1 allows is refused
+     * by the self-check below, never clamped.
+     */
+    pin?: { serial: string; notBefore: Date; notAfter: Date };
+    /** The CT poison or SCT list, from the online mint's #mintLogged. */
+    extraExtensions?: Extension[];
+  },
 ): Promise<string> {
   const task = new X509Certificate(taskSigningCertPem);
   const scope = certTaskScope(task);
@@ -206,23 +221,25 @@ export async function mintStepUpCert(
     throw new Error("action names a different requester key than the task certificate's");
   }
   const ttlMs = Math.min(opts.ttlMs ?? STEP_UP_TTL_MS, STEP_UP_TTL_MS);
-  const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+  const now = opts.pin?.notBefore ?? new Date(Math.floor(Date.now() / 1000) * 1000);
+  const notAfter = opts.pin?.notAfter ?? new Date(now.getTime() + ttlMs);
   const subjectExt = task.getExtension(OID_SUBJECT);
   const subject = subjectExt ? new TextDecoder().decode(new Uint8Array(subjectExt.value).subarray(2)) : scope.task;
   const san = task.getExtension("2.5.29.17");
   const binding = task.getExtension(OID_PEER_BINDING);
   const serial = crypto.getRandomValues(new Uint8Array(16));
   serial[0]! &= 0x7f;
+  const serialHex = opts.pin?.serial ?? hex(serial);
 
   const cert = await X509CertificateGenerator.create({
     subject: task.subject,
     issuer: opts.issuerName ?? "CN=signet-authority,O=notme",
     notBefore: now,
-    notAfter: new Date(now.getTime() + ttlMs),
+    notAfter,
     signingAlgorithm: ED25519,
     publicKey: await task.publicKey.export(),
     signingKey: rootPrivateKey,
-    serialNumber: hex(serial),
+    serialNumber: serialHex,
     extensions: [
       BASIC_CONSTRAINTS_LEAF,
       SIGNING_KEY_USAGE,
@@ -237,6 +254,7 @@ export async function mintStepUpCert(
       new Extension(OID_TASK_SCOPE, false, derTaskScopeBytes(scope.task, await actionDigest(opts.action))),
       new Extension(OID_CRITERIA, false, encodeCriteria([STEP_UP])),
       new Extension(OID_APPROVAL, false, encodeApproval(opts.approval)),
+      ...(opts.extraExtensions ?? []),
     ],
   });
 
@@ -244,6 +262,76 @@ export async function mintStepUpCert(
   const verdict = checkCriteria(null, cert);
   if (!verdict.ok) throw new Error(verdict.reason);
   return cert.toString("pem");
+}
+
+// ── The online request (D9) ──────────────────────────────────────────────
+
+/** Domain label for the requester's proof: never a bare challenge signature. */
+const REQUEST_DOMAIN = "notme/step-up-request/v1\0";
+
+/**
+ * What the requesting task signs with its key to file a request:
+ * `"notme/step-up-request/v1\0" ‖ stepUpChallenge(action)`. The label keeps
+ * the proof from being any other notme signature (ADR-016), and covering the
+ * challenge binds it to this exact action.
+ */
+export async function stepUpRequestSigningInput(a: StepUpAction): Promise<Uint8Array> {
+  const label = new TextEncoder().encode(REQUEST_DOMAIN);
+  const challenge = await stepUpChallenge(a);
+  const out = new Uint8Array(label.length + challenge.length);
+  out.set(label);
+  out.set(challenge, label.length);
+  return out;
+}
+
+const ACTION_TYPE = /^[a-z][a-z0-9-]{0,31}$/;
+const MAX_PARAMS = 16;
+const MAX_PARAM_KEY = 64;
+const MAX_PARAM_VALUE = 256;
+const NONCE_MIN = 16;
+const NONCE_MAX = 64;
+
+export type StepUpActionInput =
+  | { ok: true; type: string; params: Record<string, string>; nonce: Uint8Array }
+  | { ok: false; reason: string };
+
+/**
+ * The requester's half of an action from a request body: `type`, `params`
+ * and a base64url `nonce`. The task id and key hash are NOT taken from the
+ * body; the route fills them from the verified task certificate. Bounded, so
+ * an approval page and a stored row stay small. Refuses, never throws.
+ */
+export function parseStepUpActionInput(v: unknown): StepUpActionInput {
+  const no = (reason: string): StepUpActionInput => ({ ok: false, reason });
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return no("action must be an object");
+  const o = v as Record<string, unknown>;
+  if (typeof o.type !== "string" || !ACTION_TYPE.test(o.type)) {
+    return no("action.type must be 1-32 characters of a-z, 0-9 and '-', starting with a letter");
+  }
+  if (typeof o.params !== "object" || o.params === null || Array.isArray(o.params)) {
+    return no("action.params must be an object of strings");
+  }
+  const entries = Object.entries(o.params as Record<string, unknown>);
+  if (entries.length > MAX_PARAMS) return no(`action.params allows at most ${MAX_PARAMS} entries`);
+  const params: Record<string, string> = {};
+  for (const [k, val] of entries) {
+    if (k.length === 0 || k.length > MAX_PARAM_KEY) return no(`action.params keys must be 1-${MAX_PARAM_KEY} characters`);
+    if (typeof val !== "string") return no("action.params values must be strings");
+    if (val.length > MAX_PARAM_VALUE) return no(`action.params values allow at most ${MAX_PARAM_VALUE} characters`);
+    params[k] = val;
+  }
+  if (typeof o.nonce !== "string" || !/^[A-Za-z0-9_-]+$/.test(o.nonce)) return no("action.nonce must be base64url");
+  let nonce: Uint8Array;
+  try {
+    const b64 = o.nonce.replace(/-/g, "+").replace(/_/g, "/");
+    nonce = Uint8Array.from(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)), (c) => c.charCodeAt(0));
+  } catch {
+    return no("action.nonce must be base64url");
+  }
+  if (nonce.length < NONCE_MIN || nonce.length > NONCE_MAX) {
+    return no(`action.nonce must be ${NONCE_MIN}-${NONCE_MAX} bytes`);
+  }
+  return { ok: true, type: o.type, params, nonce };
 }
 
 /** `.1.9`: SEQUENCE { UTF8String task, OCTET STRING goalHash } (cert-authority.ts's layout). */

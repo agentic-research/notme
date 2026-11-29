@@ -26,8 +26,10 @@ import {
   checkStepUp,
   encodeApproval,
   mintStepUpCert,
+  parseStepUpActionInput,
   readApproval,
   stepUpChallenge,
+  stepUpRequestSigningInput,
 } from "../step-up";
 
 const GOAL = "a".repeat(64);
@@ -243,5 +245,67 @@ describe("the verifier's two-certificate check (ADR-024 D7)", () => {
       ok: false,
       reason: "step-up carries no approval (.1.11)",
     });
+  });
+});
+
+describe("the online request (ADR-024 D9)", () => {
+  const b64u = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+  it("step-up.request.parse — type, params and nonce parse; task id and key come from elsewhere", () => {
+    const nonce = crypto.getRandomValues(new Uint8Array(16));
+    const r = parseStepUpActionInput({ type: "deploy", params: { env: "prod", commit: "abc" }, nonce: b64u(nonce) });
+    expect(r).toEqual({ ok: true, type: "deploy", params: { env: "prod", commit: "abc" }, nonce });
+  });
+
+  it("step-up.request.parse-refuses — every malformed field is refused with a reason, never thrown", () => {
+    const n = b64u(new Uint8Array(16));
+    const bad: unknown[] = [
+      null,
+      "x",
+      { params: {}, nonce: n },
+      { type: "Deploy", params: {}, nonce: n },
+      { type: "a".repeat(33), params: {}, nonce: n },
+      { type: "deploy", params: [], nonce: n },
+      { type: "deploy", params: { env: 1 }, nonce: n },
+      { type: "deploy", params: { ["k".repeat(65)]: "v" }, nonce: n },
+      { type: "deploy", params: { k: "v".repeat(257) }, nonce: n },
+      { type: "deploy", params: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, "v"])), nonce: n },
+      { type: "deploy", params: {} },
+      { type: "deploy", params: {}, nonce: b64u(new Uint8Array(15)) },
+      { type: "deploy", params: {}, nonce: b64u(new Uint8Array(65)) },
+      { type: "deploy", params: {}, nonce: "not base64url!" },
+    ];
+    for (const b of bad) {
+      const r = parseStepUpActionInput(b);
+      expect(r.ok, JSON.stringify(b)?.slice(0, 80)).toBe(false);
+      if (!r.ok) expect(r.reason).toMatch(/\S/);
+    }
+  });
+
+  it("step-up.request.signing-input — the proof covers a domain label and the challenge, so it is not a challenge signature", async () => {
+    const { action } = await taskAndAction();
+    const input = await stepUpRequestSigningInput(action);
+    const label = new TextEncoder().encode("notme/step-up-request/v1\0");
+    expect(hex(input.subarray(0, label.length))).toBe(hex(label));
+    expect(hex(input.subarray(label.length))).toBe(hex(await stepUpChallenge(action)));
+    // Another action gives another input.
+    expect(hex(await stepUpRequestSigningInput({ ...action, params: { env: "dev", commit: "abc" } }))).not.toBe(hex(input));
+  });
+
+  it("step-up.mint.pin — under a pin the serial and validity are the pin's, so a precertificate and its final match", async () => {
+    const { taskPem, action } = await taskAndAction();
+    const notBefore = new Date(Math.floor(Date.now() / 1000) * 1000);
+    const pin = { serial: "0123456789abcdef0123456789abcdef", notBefore, notAfter: new Date(notBefore.getTime() + 300_000) };
+    const cert = new X509Certificate(await mintStepUpCert(rootKeys.privateKey, taskPem, { action, approval: UV(), epoch: 3, pin }));
+    expect(cert.serialNumber).toBe(pin.serial);
+    expect(cert.notBefore.getTime()).toBe(pin.notBefore.getTime());
+    expect(cert.notAfter.getTime()).toBe(pin.notAfter.getTime());
+    // A pin longer than step-up/1 allows is refused by the producer's own check.
+    await expect(
+      mintStepUpCert(rootKeys.privateKey, taskPem, {
+        action, approval: UV(), epoch: 3,
+        pin: { ...pin, notAfter: new Date(notBefore.getTime() + 301_000) },
+      }),
+    ).rejects.toThrow(/at most 300s/);
   });
 });

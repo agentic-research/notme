@@ -182,6 +182,42 @@ certificate inside its window replays the same action by the same task
 key. A verifier guarding a non-idempotent action records the step-up
 serial as spent, as receipts do (mint-path §5.4).
 
+### D9. The online flow (implementation of D1-D5)
+
+The shape of the tier device flow (`/cert/issuing-ca/device`, RFC 8628),
+with a fresh assertion over the action instead of the session alone:
+
+1. **`POST /step-up/request`** (the agent; unauthenticated, rate-limited):
+   `{ task_cert, chain: [tier], action: { type, params, nonce }, proof }`.
+   notme verifies the chain to its root at the current epoch, requires a
+   `.1.9` task scope, and fills `task_id` and `requester_spki_sha256` from
+   the certificate. `proof` is Ed25519 by the task key over
+   `"notme/step-up-request/v1\0" ‖ challenge`, so only the holder of the task
+   key can put an approval request in front of a human. The approver is the
+   principal the tier names (`.1.1`): only the human whose machine it is.
+   The reply carries `device_code`, `user_code` (the matching code, D2),
+   `verification_uri`, the canonical `action` bytes and their digest.
+2. **`GET /step-up?code=`** (the human, in a passkey session): shows `type`,
+   `params`, the agent's identity, the task and the code. Only the approver
+   sees it.
+3. **`POST /step-up/options`**: WebAuthn request options whose challenge
+   *is* `stepUpChallenge(action)`, `userVerification: "required"`, and
+   `allowCredentials` limited to the approver's credentials.
+4. **`POST /step-up/approve`**: verifies the assertion against that
+   challenge with UV required (D5), checks that the credential belongs to
+   the approver, claims the request (one approval per request), and mints
+   the `step-up/1` certificate through the same CT-logged path as every
+   online mint. The assertion is kept on the request row (D7, audit).
+   **`POST /step-up/deny`** ends it.
+5. **`POST /step-up/token`** (the agent): `{ device_code }`, with RFC 8628
+   §3.5's error names: `authorization_pending`, `access_denied`,
+   `expired_token`, `invalid_grant`. No proof is needed to collect: the
+   certificate certifies the task's own key and is useless without it (D3).
+
+A request lives 300 s. Delivery to the human is the URL; Web Push is
+mint-path §6, phase 4. Every step-up in this phase is `passkey-uv`, and
+`passkey-up` waits for sigpol to carry a policy that asks for it (D6).
+
 ## Composition with signet ADR-009
 
 A presence-gated signing key (Secure Enclave plus Touch ID) proves
