@@ -1,0 +1,19 @@
+# Socket dependency-change scanning (notme-d04f00). ADVISORY: Socket reports
+# on pull requests and commits, but its check is NOT a required status check,
+# so a new-package or baseline heuristic cannot block a security release.
+# Promote individual alert types to blocking only after a clean baseline and
+# one controlled dependency PR (see SECURITY.md, "Dependency scanning").
+#
+# Socket ingests dependency manifests and lockfiles, never source. Here those
+# are the pnpm workspace (package.json files + pnpm-lock.yaml), proxy/Cargo.*,
+# and gen/go/go.*. Which of these Socket actually analyses is decided by its
+# supported-ecosystems list, not by this file. GitHub Actions pins stay under
+# `task pin:check` (scripts/check-sha-pins.ts), which remains authoritative.
+version: 2
+
+githubApp:
+  enabled: true
+  pullRequestAlertsEnabled: true
+  dependencyOverviewEnabled: true
+  projectReportsEnabled: true
+  disableCommentsAndCheckRuns: false

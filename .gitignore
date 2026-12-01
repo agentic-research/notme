@@ -20,6 +20,7 @@
 !NOTICE
 !README.md
 !SECURITY.md
+!socket.yml
 !ARCHITECTURE.md
 !Taskfile.yml
 !go.work

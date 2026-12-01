@@ -50,6 +50,13 @@ Set via `NOTME_KEY_STORAGE` env var. Default: `cf-managed`, unless `NOTME_KEK_SE
 - Server-side threat model: [`worker/THREAT_MODEL.md`](worker/THREAT_MODEL.md). Each row's `test` column maps to a named test in `worker/src/__tests__/`.
 - Executable threat-model + cross-repo contract assertions: [`worker/src/__tests__/threat-model.test.ts`](worker/src/__tests__/threat-model.test.ts). Encodes the 11 consumer↔server contract assumptions surfaced by the 2026-05-16 security review (OIDC audience, trusted issuers, CABundle CBOR canonical bytes, revocation seqno monotonicity, DPoP proof shape, scope vocabulary, AuthService RPC surface, redirect-URI normalization, GHA fork-PR boundary, and AuthService per-session credential isolation). Cross-repo invariants needing server-produced fixtures are marked `it.todo` and name the fixture.
 
+## Dependency scanning
+
+- `socket.yml` configures the Socket GitHub App (notme-d04f00) in **advisory** mode: it comments on dependency changes in pull requests and reports on commits, but its check is not required, so it cannot block a release. Socket says it reads only package manifests and lockfiles, never source.
+- Installing the App is an owner action. Before installing, review the GitHub permissions it requests (checks, contents, pull requests). No Socket API token and no Socket Action are used.
+- `task pin:check` stays the authority on GitHub Actions: every `uses:` is pinned to a full commit SHA.
+- An alert type (for example malware, typosquat or install scripts) becomes a required check only after a clean baseline and one controlled dependency PR.
+
 ## Known Limitations
 
 - WebAuthn implementation has not been independently audited
