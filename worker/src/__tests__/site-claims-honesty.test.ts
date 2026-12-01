@@ -216,10 +216,20 @@ describe("site claims stay coupled to what the code does", () => {
     expect(tiles.length).toBeGreaterThan(0);
     for (const tile of tiles) {
       const num = tile.match(/class="stat-num[^"]*">([^<]+)</)?.[1] ?? "?";
+      const src = tile.match(/<a class="stat-src" href="([^"]+)"[^>]*>([^<]+)<\/a>/);
       expect(
-        /<a class="stat-src" href="[^"]+">[^<]+<\/a>/.test(tile),
+        src,
         `index.html stat tile "${num}" has no .stat-src link. Cite where the ` +
           `number comes from, or remove the tile.`,
+      ).toBeTruthy();
+      // A number from our own work may point at our own write-up; anyone
+      // else's number links to where they published it, so a reader can
+      // check it against the original rather than against us.
+      const [, href, label] = src!;
+      expect(
+        /^https:\/\//.test(href!) || /^source: our /.test(label!),
+        `index.html stat tile "${num}" cites "${label}" at ${href}: a number ` +
+          `that is not ours must link to its original source.`,
       ).toBe(true);
     }
   });
