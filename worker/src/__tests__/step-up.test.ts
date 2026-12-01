@@ -23,7 +23,9 @@ import {
   type StepUpPolicy,
   actionCanonical,
   actionDigest,
+  checkDeploy,
   checkStepUp,
+  deployParamsProblem,
   encodeApproval,
   mintStepUpCert,
   parseStepUpActionInput,
@@ -69,7 +71,7 @@ beforeAll(async () => {
 });
 
 /** A task (its signing certificate) and an action it requests. */
-async function taskAndAction(name = "deploy-task", params: Record<string, string> = { env: "prod", commit: "abc" }) {
+async function taskAndAction(name = "release-task", params: Record<string, string> = { env: "prod", commit: "abc" }) {
   const signing = await ed();
   const pair = await mintTaskCertPair(tierPem, tierKey, await pubPem((await p256()).publicKey), await pubPem(signing.publicKey), {
     task: name,
@@ -79,7 +81,7 @@ async function taskAndAction(name = "deploy-task", params: Record<string, string
   });
   const taskCert = new X509Certificate(pair.certificates.signing);
   const action: StepUpAction = {
-    type: "deploy",
+    type: "release",
     params,
     taskId: name,
     requesterSpkiSha256: await sha256(taskCert.publicKey.rawData),
@@ -253,8 +255,8 @@ describe("the online request (ADR-024 D9)", () => {
 
   it("step-up.request.parse — type, params and nonce parse; task id and key come from elsewhere", () => {
     const nonce = crypto.getRandomValues(new Uint8Array(16));
-    const r = parseStepUpActionInput({ type: "deploy", params: { env: "prod", commit: "abc" }, nonce: b64u(nonce) });
-    expect(r).toEqual({ ok: true, type: "deploy", params: { env: "prod", commit: "abc" }, nonce });
+    const r = parseStepUpActionInput({ type: "release", params: { env: "prod", commit: "abc" }, nonce: b64u(nonce) });
+    expect(r).toEqual({ ok: true, type: "release", params: { env: "prod", commit: "abc" }, nonce });
   });
 
   it("step-up.request.parse-refuses — every malformed field is refused with a reason, never thrown", () => {
@@ -265,15 +267,15 @@ describe("the online request (ADR-024 D9)", () => {
       { params: {}, nonce: n },
       { type: "Deploy", params: {}, nonce: n },
       { type: "a".repeat(33), params: {}, nonce: n },
-      { type: "deploy", params: [], nonce: n },
-      { type: "deploy", params: { env: 1 }, nonce: n },
-      { type: "deploy", params: { ["k".repeat(65)]: "v" }, nonce: n },
-      { type: "deploy", params: { k: "v".repeat(257) }, nonce: n },
-      { type: "deploy", params: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, "v"])), nonce: n },
-      { type: "deploy", params: {} },
-      { type: "deploy", params: {}, nonce: b64u(new Uint8Array(15)) },
-      { type: "deploy", params: {}, nonce: b64u(new Uint8Array(65)) },
-      { type: "deploy", params: {}, nonce: "not base64url!" },
+      { type: "release", params: [], nonce: n },
+      { type: "release", params: { env: 1 }, nonce: n },
+      { type: "release", params: { ["k".repeat(65)]: "v" }, nonce: n },
+      { type: "release", params: { k: "v".repeat(257) }, nonce: n },
+      { type: "release", params: Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`k${i}`, "v"])), nonce: n },
+      { type: "release", params: {} },
+      { type: "release", params: {}, nonce: b64u(new Uint8Array(15)) },
+      { type: "release", params: {}, nonce: b64u(new Uint8Array(65)) },
+      { type: "release", params: {}, nonce: "not base64url!" },
     ];
     for (const b of bad) {
       const r = parseStepUpActionInput(b);
@@ -307,5 +309,173 @@ describe("the online request (ADR-024 D9)", () => {
         pin: { ...pin, notAfter: new Date(notBefore.getTime() + 301_000) },
       }),
     ).rejects.toThrow(/at most 300s/);
+  });
+});
+
+describe("deploy/1 — a step-up for one deploy (mint-path spec §6, notme-bdeeb5)", () => {
+  const COMMIT = "0123456789abcdef0123456789abcdef01234567";
+  const deployParams = (over: Record<string, string> = {}) => ({ commit: COMMIT, environment: "production", ...over });
+  async function deployTask(params: Record<string, string> = deployParams()) {
+    const t = await taskAndAction(`deploy-${crypto.randomUUID().slice(0, 6)}`, params);
+    return { ...t, action: { ...t.action, type: "deploy" } };
+  }
+  /** Re-sign `cert` with its .1.10 replaced: the one way to isolate the criteria check. */
+  async function withCriteria(cert: X509Certificate, name: string) {
+    const { encodeCriteria } = await import("../criteria");
+    const { Extension } = await import("@peculiar/x509");
+    return new X509Certificate(
+      (
+        await X509CertificateGenerator.create({
+          subject: cert.subject,
+          issuer: cert.issuer,
+          notBefore: cert.notBefore,
+          notAfter: cert.notAfter,
+          signingAlgorithm: ED25519,
+          publicKey: await cert.publicKey.export(),
+          signingKey: rootKeys.privateKey,
+          serialNumber: "03",
+          extensions: cert.extensions.map((e) =>
+            e.type.endsWith(".1.10") ? new Extension(e.type, false, encodeCriteria([{ name, version: 1 }])) : e,
+          ),
+        })
+      ).toString("pem"),
+    );
+  }
+
+  it("deploy.params — commit, environment and optional repo; anything else is refused with a reason", () => {
+    expect(deployParamsProblem(deployParams())).toBeNull();
+    expect(deployParamsProblem(deployParams({ commit: "ab".repeat(32) }))).toBeNull();
+    expect(deployParamsProblem(deployParams({ repo: "octo/widgets" }))).toBeNull();
+    const bads: Record<string, string>[] = [
+      deployParams({ commit: "c0ffee" }), // abbreviated: names whatever it later collides with
+      deployParams({ commit: COMMIT.toUpperCase() }),
+      deployParams({ environment: "" }),
+      deployParams({ environment: "prod uction" }),
+      deployParams({ repo: "no-slash" }),
+      deployParams({ env: "prod" }), // an unknown key no verifier would understand
+      { environment: "production" },
+      { commit: COMMIT },
+    ];
+    for (const bad of bads) {
+      expect(deployParamsProblem(bad), JSON.stringify(bad)).toMatch(/\S/);
+    }
+    // The request parser applies it to type "deploy" only.
+    const n = btoa(String.fromCharCode(...new Uint8Array(16))).replace(/=+$/, "");
+    expect(parseStepUpActionInput({ type: "deploy", params: { commit: "c0ffee", env: "prod" }, nonce: n })).toMatchObject({ ok: false });
+    expect(parseStepUpActionInput({ type: "release", params: { commit: "c0ffee", env: "prod" }, nonce: n })).toMatchObject({ ok: true });
+  });
+
+  it("deploy.mint — a deploy action mints deploy/1, not step-up/1; a malformed deploy is never minted", async () => {
+    const d = await deployTask();
+    const cert = new X509Certificate(await mintStepUpCert(rootKeys.privateKey, d.taskPem, { action: d.action, approval: UV(), epoch: 3 }));
+    expect(checkCriteria(null, cert)).toMatchObject({ ok: true, criteria: { name: "deploy", version: 1 } });
+    const bad = await deployTask(deployParams({ commit: "c0ffee" }));
+    await expect(
+      mintStepUpCert(rootKeys.privateKey, bad.taskPem, { action: bad.action, approval: UV(), epoch: 3 }),
+    ).rejects.toThrow(/commit/);
+  });
+
+  it("deploy.criteria.authority-only — a deploy/1 leaf stands alone within 900 s, and is refused under a tier", async () => {
+    // From the phase 2 review (bead comment): checkCriteria rule 4 with
+    // tier = null had no test, because nothing minted authority criteria.
+    const d = await deployTask();
+    const notBefore = new Date(Math.floor(Date.now() / 1000) * 1000);
+    const pin = (s: number) => ({ serial: "0abc", notBefore, notAfter: new Date(notBefore.getTime() + s * 1000) });
+    const at900 = new X509Certificate(
+      await mintStepUpCert(rootKeys.privateKey, d.taskPem, { action: d.action, approval: UV(), epoch: 3, pin: pin(900) }),
+    );
+    expect(checkCriteria(null, at900)).toMatchObject({ ok: true });
+    expect(checkCriteria(new X509Certificate(tierPem), at900)).toMatchObject({ ok: false });
+    await expect(
+      mintStepUpCert(rootKeys.privateKey, d.taskPem, { action: d.action, approval: UV(), epoch: 3, pin: pin(901) }),
+    ).rejects.toThrow(/at most 900s/);
+  });
+
+  it("deploy.check.accepts — the task, its deploy/1 and the same deploy pass checkDeploy", async () => {
+    const d = await deployTask();
+    const cert = new X509Certificate(await mintStepUpCert(rootKeys.privateKey, d.taskPem, { action: d.action, approval: UV(), epoch: 3 }));
+    expect(await checkDeploy(d.taskCert, cert, d.action, new Date())).toEqual({ ok: true });
+    // Another commit is another action.
+    const other = { ...d.action, params: deployParams({ commit: "f".repeat(40) }) };
+    expect(await checkDeploy(d.taskCert, cert, other, new Date())).toMatchObject({ ok: false });
+  });
+
+  it("deploy.check.criteria — a step-up/1 cannot stand in for deploy/1, nor deploy/1 for a generic step-up", async () => {
+    const d = await deployTask();
+    const real = new X509Certificate(await mintStepUpCert(rootKeys.privateKey, d.taskPem, { action: d.action, approval: UV(), epoch: 3 }));
+    // Same action digest, same key, same approval: only .1.10 differs.
+    expect(await checkDeploy(d.taskCert, await withCriteria(real, "step-up"), d.action, new Date())).toEqual({
+      ok: false,
+      reason: "not a deploy/1 certificate",
+    });
+    const g = await taskAndAction();
+    const generic = new X509Certificate(await mintStepUpCert(rootKeys.privateKey, g.taskPem, { action: g.action, approval: UV(), epoch: 3 }));
+    expect(await checkStepUp(g.taskCert, generic, g.action, POLICY, new Date())).toEqual({ ok: true });
+    expect(await checkStepUp(g.taskCert, await withCriteria(generic, "deploy"), g.action, POLICY, new Date())).toEqual({
+      ok: false,
+      reason: "not a step-up/1 certificate",
+    });
+  });
+
+  it("deploy.check.params — a root-signed deploy/1 over an abbreviated commit is still refused by the verifier", async () => {
+    // notme's producer never mints this (deploy.mint); a verifier does not
+    // take the producer's word for it. Same task, same key, same approval,
+    // and a goal hash that really is the digest of the malformed action.
+    const d = await deployTask();
+    const real = new X509Certificate(await mintStepUpCert(rootKeys.privateKey, d.taskPem, { action: d.action, approval: UV(), epoch: 3 }));
+    const bad = { ...d.action, params: deployParams({ commit: "c0ffee" }) };
+    const { derTlv, derUtf8String } = await import("../cert-authority");
+    const { Extension } = await import("@peculiar/x509");
+    const goal = Uint8Array.from((await actionDigest(bad)).match(/../g)!.map((h) => parseInt(h, 16)));
+    const scope = derTlv(0x30, new Uint8Array([...derUtf8String(bad.taskId), ...derTlv(0x04, goal)]));
+    const forged = new X509Certificate(
+      (
+        await X509CertificateGenerator.create({
+          subject: real.subject,
+          issuer: real.issuer,
+          notBefore: real.notBefore,
+          notAfter: real.notAfter,
+          signingAlgorithm: ED25519,
+          publicKey: await real.publicKey.export(),
+          signingKey: rootKeys.privateKey,
+          serialNumber: "04",
+          extensions: real.extensions.map((e) => (e.type.endsWith(".1.9") ? new Extension(e.type, false, scope) : e)),
+        })
+      ).toString("pem"),
+    );
+    // Control: the generic check alone would accept it.
+    expect(await checkStepUp(d.taskCert, forged, bad, { method: "passkey-uv", maxAgeS: 300 }, new Date())).toEqual({ ok: true });
+    expect(await checkDeploy(d.taskCert, forged, bad, new Date())).toMatchObject({ ok: false, reason: /commit/ });
+  });
+
+  it("deploy.check.policy — passkey-up, an approval older than 300 s, or a non-deploy action is refused", async () => {
+    const d = await deployTask();
+    const up = new X509Certificate(
+      await mintStepUpCert(rootKeys.privateKey, d.taskPem, {
+        action: d.action,
+        approval: { approver: "alice-principal", method: "passkey-up", assertedAt: new Date() },
+        epoch: 3,
+      }),
+    );
+    expect(await checkDeploy(d.taskCert, up, d.action, new Date())).toMatchObject({ ok: false, reason: /passkey-uv/ });
+
+    const assertedAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 200_000);
+    const old = new X509Certificate(
+      await mintStepUpCert(rootKeys.privateKey, d.taskPem, {
+        action: d.action,
+        approval: UV(assertedAt),
+        epoch: 3,
+        pin: { serial: "0def", notBefore: assertedAt, notAfter: new Date(assertedAt.getTime() + 900_000) },
+      }),
+    );
+    expect(await checkDeploy(d.taskCert, old, d.action, new Date(assertedAt.getTime() + 299_000))).toEqual({ ok: true });
+    expect(await checkDeploy(d.taskCert, old, d.action, new Date(assertedAt.getTime() + 301_000))).toMatchObject({
+      ok: false,
+      reason: "approval is older than policy allows",
+    });
+
+    const g = await taskAndAction();
+    const generic = new X509Certificate(await mintStepUpCert(rootKeys.privateKey, g.taskPem, { action: g.action, approval: UV(), epoch: 3 }));
+    expect(await checkDeploy(g.taskCert, generic, g.action, new Date())).toEqual({ ok: false, reason: "not a deploy action" });
   });
 });

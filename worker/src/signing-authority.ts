@@ -478,7 +478,7 @@ export const ALARM_BREAKER_COOLOFF_BASE_MS = 15 * 60 * 1000;
 export const ALARM_BREAKER_COOLOFF_MAX_MS = 2 * 60 * 60 * 1000;
 
 import { keyIdFromSpki } from "./key-id";
-import { ADMIN_SCOPES, PRIOR_ADMIN_SCOPES, SIGNING_SCOPES } from "./auth/admin-scopes";
+import { ADMIN_SCOPES, ADMIN_SCOPE_MIGRATIONS, PRIOR_ADMIN_SCOPES } from "./auth/admin-scopes";
 import {
   consumeInviteReservation,
   createPrincipal,
@@ -3456,6 +3456,18 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
     `);
   }
 
+  /** A live (unrevoked, unexpired) deployApprove grant, read from the grant store now. */
+  #holdsDeployApprove(principalId: string): boolean {
+    ensurePrincipalSchema(this.ctx.storage.sql);
+    const [{ n }] = [
+      ...this.ctx.storage.sql.exec<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM capability_grants WHERE principal_id = ? AND scope = 'deployApprove' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > datetime('now'))",
+        principalId,
+      ),
+    ];
+    return n > 0;
+  }
+
   /** The stored action, rebuilt exactly as it was requested. */
   #stepUpActionOf(row: {
     action_type: string;
@@ -3494,7 +3506,14 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
     | { ok: true; deviceCode: string; userCode: string; action: string; actionDigest: string; expiresIn: number }
     | {
         ok: false;
-        reason: "invalid_action" | "invalid_chain" | "not_a_task" | "invalid_proof" | "busy" | "source_busy";
+        reason:
+          | "invalid_action"
+          | "invalid_chain"
+          | "not_a_task"
+          | "invalid_proof"
+          | "not_permitted"
+          | "busy"
+          | "source_busy";
         detail?: string;
       }
   > {
@@ -3547,6 +3566,12 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
     const { verifyEd25519PopProof } = await import("./auth/pop");
     if (!(await verifyEd25519PopProof(await su.stepUpRequestSigningInput(action), taskKey, params.proof))) {
       return { ok: false, reason: "invalid_proof" };
+    }
+    // A deploy is put in front of a human only if that human may approve
+    // deploys (mint-path spec §6: a grant on the principal, not a property of
+    // a device). Checked again at approval, so a revocation in between holds.
+    if (action.type === su.DEPLOY_ACTION_TYPE && !this.#holdsDeployApprove(approver)) {
+      return { ok: false, reason: "not_permitted", detail: "the tier's principal holds no deployApprove grant" };
     }
 
     const now = Math.floor(Date.now() / 1000);
@@ -3686,7 +3711,7 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
     | { ok: true; serial: string }
     | {
         ok: false;
-        reason: "not_found" | "expired" | "not_pending" | "wrong_credential" | "assertion_failed";
+        reason: "not_found" | "expired" | "not_pending" | "wrong_credential" | "assertion_failed" | "not_permitted";
       }
   > {
     this.#ensureStepUpSchema();
@@ -3743,6 +3768,12 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
       assertedAt = new Date(Math.floor(Date.now() / 1000) * 1000);
     } catch {
       return { ok: false, reason: "assertion_failed" };
+    }
+
+    // The grant is read live HERE, after the assertion: a deployApprove
+    // revoked since the request was filed stops the mint.
+    if (row.action_type === su.DEPLOY_ACTION_TYPE && !this.#holdsDeployApprove(row.approver)) {
+      return { ok: false, reason: "not_permitted" };
     }
 
     // CLAIM, as a compare-and-swap: exactly one approval sees changes() = 1
@@ -5781,6 +5812,37 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
     return revokeCapability(this.ctx.storage.sql, principalId, scope, revokedBy);
   }
 
+  /**
+   * An administrator grants one scope to a principal that already exists
+   * (notme-bdeeb5: deployApprove for someone invited without it). The
+   * counterpart of revokeCapability, and the same power an invite has, so the
+   * same rule: the grantor holds authorityManage and the scope, LIVE, read
+   * from the grant store here rather than trusted from the caller. A
+   * principal that does not exist is refused, not created.
+   *
+   * ONLY deployApprove (POST_JOIN_GRANTABLE). Administration, minting and
+   * signing still arrive only through an invite, chosen when the person is
+   * let in; this route cannot quietly raise someone already inside to admin.
+   */
+  async grantCapabilityTo(params: { principalId: string; scope: string; grantedBy: string }): Promise<
+    | { ok: true; granted: boolean }
+    | { ok: false; reason: "not_grantable" | "not_permitted" | "no_such_principal" }
+  > {
+    const { POST_JOIN_GRANTABLE } = await import("./auth/admin-scopes");
+    const { canGrant, getCapabilities, getPrincipal } = await import("./auth/principals");
+    const sql = this.ctx.storage.sql;
+    const grantor = getCapabilities(sql, params.grantedBy);
+    // Non-administrators are refused before anything else is said.
+    if (!grantor.includes("authorityManage")) return { ok: false, reason: "not_permitted" };
+    if (!(POST_JOIN_GRANTABLE as readonly string[]).includes(params.scope)) return { ok: false, reason: "not_grantable" };
+    if (!canGrant(grantor, params.scope)) return { ok: false, reason: "not_permitted" };
+    if (!getPrincipal(sql, params.principalId)) return { ok: false, reason: "no_such_principal" };
+    if (getCapabilities(sql, params.principalId).includes(params.scope)) return { ok: true, granted: false };
+    grantCapability(sql, params.principalId, params.scope, params.grantedBy);
+    console.warn({ event: "grant.added", principalId: params.principalId, scope: params.scope, by: params.grantedBy });
+    return { ok: true, granted: true };
+  }
+
   async listGrants(
     principalId: string,
   ): Promise<import("./auth/principals").Grant[]> {
@@ -5804,7 +5866,8 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
    * (bridgeCert + authorityManage + certMint, all live). A partial admin was
    * never a deployer and is left alone.
    *
-   * WHAT: sign:git and sign:attestation — but only a scope the principal has
+   * WHAT: each scope in ADMIN_SCOPE_MIGRATIONS (sign:git and
+   * sign:attestation, notme-486e8a; deployApprove, notme-bdeeb5) — but only a scope the principal has
    * NO row for, live or revoked. A deliberate revocation must stick; a
    * migration that re-granted on every cold start would make revoking your
    * own signing scope impossible.
@@ -5812,7 +5875,7 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
    * A leaked stub calling this gains nothing a deployer could not already do:
    * it only ever grants signing purposes to principals that already hold
    * authorityManage and certMint. Recorded as granted_by
-   * "migration:notme-486e8a", so listGrants shows where it came from.
+   * "migration:<bead>", so listGrants shows where it came from.
    */
   async migrateAdminSigningScopes(): Promise<{ granted: number }> {
     return { granted: this.#migrateAdminSigningScopes() };
@@ -5834,7 +5897,7 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
     const deployers = [...holders[0]!].filter((pid) => holders.every((h) => h.has(pid)));
     let granted = 0;
     for (const pid of deployers) {
-      for (const scope of SIGNING_SCOPES) {
+      for (const { scope, bead } of ADMIN_SCOPE_MIGRATIONS) {
         const [{ n }] = [
           ...sql.exec<{ n: number }>(
             "SELECT COUNT(*) AS n FROM capability_grants WHERE principal_id = ? AND scope = ?",
@@ -5843,7 +5906,7 @@ export class SigningAuthority extends DurableObject<SigningAuthorityEnv> {
           ),
         ];
         if (n === 0) {
-          grantCapability(sql, pid, scope, "migration:notme-486e8a");
+          grantCapability(sql, pid, scope, `migration:${bead}`);
           granted++;
         }
       }

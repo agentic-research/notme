@@ -2,8 +2,9 @@
 
 **Status:** accepted (2026-11-09; owner: "These make sense I think").
 Implemented: offline half (mint and `checkStepUp`) and the online flow, D9
-(`notme-d92ba1`). Not yet: `deploy/1` on top of it (`notme-bdeeb5`), Web
-Push delivery (mint-path §6 phase 4), and `passkey-up` (waits on sigpol, D6).
+(`notme-d92ba1`); `deploy/1` on top of it, D10 (`notme-bdeeb5`). Not yet:
+Web Push delivery (mint-path §6 phase 4), the break-glass approval window,
+and `passkey-up` (waits on sigpol, D6).
 **Beads:** `notme-070b21` (this decision); related: `notme-8eb592` (a human
 acceptor cannot sign DSSE), `notme-bdeeb5` (mint path phase 4: deploy
 approval from a phone), `notme-1b46a8` (issuance log)
@@ -220,6 +221,31 @@ with a fresh assertion over the action instead of the session alone:
 A request lives 300 s. Delivery to the human is the URL; Web Push is
 mint-path §6, phase 4. Every step-up in this phase is `passkey-uv`, and
 `passkey-up` waits for sigpol to carry a policy that asks for it (D6).
+
+### D10. `deploy/1`, the first guarded action (notme-bdeeb5)
+
+A step-up whose `type` is `deploy` is a deploy approval:
+
+- **params** are exactly `commit` (a full 40- or 64-character lowercase
+  object id; an abbreviation names whatever it later collides with),
+  `environment`, and optionally `repo` (`owner/name`). Anything else is
+  refused at request and never minted.
+- **the right to approve** is a `deployApprove` grant on the approver
+  (mint-path §6: a grant on the principal, not a property of a device). It is
+  read live when the request is filed and again after the assertion
+  verifies, so a revocation in between stops the mint.
+- **who holds it** is the administrators' choice, per person: the first
+  deployer holds it (an existing deployer gains it once, on the next start,
+  as `migration:notme-bdeeb5`; a deliberate revocation sticks). An invite
+  offers it as a checkbox that is off by default. Someone already inside
+  receives it only through `POST /principals/:id/grant`, which adds
+  `deployApprove` and nothing else; every other power still arrives only
+  with an invite.
+- **the certificate** carries `.1.10` `deploy/1` instead of `step-up/1`, for
+  300 s (the criteria allows 900). A verifier runs `checkDeploy`: the action is
+  a well-formed deploy, the certificate is `deploy/1`, and the approval is
+  `passkey-uv` and at most 300 s old (D6's interim policy). A `step-up/1`
+  cannot stand in for a `deploy/1`, nor the reverse.
 
 ## Composition with signet ADR-009
 

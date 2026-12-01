@@ -2958,6 +2958,41 @@ export default {
         }
       }
 
+      // POST /principals/:id/grant — add one grant to an existing principal
+      // (notme-bdeeb5). The counterpart of revoke: deployApprove is opt-in
+      // per person, and someone invited without it had no way to receive it
+      // short of a second invite. The DO decides: deployApprove only;
+      // authorityManage plus the scope itself, both live (canGrant); and the
+      // target must exist.
+      {
+        const m = /^\/principals\/([^/]+)\/grant$/.exec(pathname);
+        if (m && request.method === "POST") {
+          const cookie = parseCookie(request.headers.get("cookie") || "", "notme_session");
+          if (!cookie) return jsonErr("sign in first", 401);
+          const authority = env.SIGNING_AUTHORITY.get(env.SIGNING_AUTHORITY.idFromName("default"));
+          const sc = await checkSession(env, authority, cookie);
+          if (sc.limited) return rateLimitedResponse();
+          const session = sc.session;
+          if (!session) return jsonErr("invalid session", 401);
+          let body: { scope?: unknown } = {};
+          try {
+            body = (await request.json()) as typeof body;
+          } catch {
+            /* empty body */
+          }
+          if (typeof body.scope !== "string" || !body.scope) return jsonErr("scope required", 400);
+          const target = decodeURIComponent(m[1]!);
+          const r = await authority.grantCapabilityTo({ principalId: target, scope: body.scope, grantedBy: session.principalId });
+          if (!r.ok) {
+            if (r.reason === "not_permitted") return jsonErr(`cannot grant scope you don't have: ${body.scope}`, 403);
+            if (r.reason === "no_such_principal") return jsonErr("no such principal", 404);
+            return jsonErr(`only deployApprove can be granted after joining; ${body.scope} comes with an invite`, 400);
+          }
+          console.log(`[grant] principal=${target} scope=${body.scope} by=${session.principalId} granted=${r.granted}`);
+          return Response.json({ granted: r.granted, principal_id: target, scope: body.scope });
+        }
+      }
+
       // GET /join#t=<token> — the invite landing page. The token is in the
       // fragment, so this request does not carry it (and must not require
       // it); the page reads it from location.hash and POSTs it to /join.
@@ -3581,6 +3616,7 @@ export default {
         });
         if (!r.ok) {
           if (r.reason === "invalid_proof") return jsonErr("invalid_proof", 401);
+          if (r.reason === "not_permitted") return jsonErr(`not_permitted: ${r.detail}`, 403);
           if (r.reason === "source_busy") return jsonErr("too many pending step-ups from your network — retry shortly", 429);
           if (r.reason === "busy") return jsonErr("too many pending step-ups — retry shortly", 503);
           return jsonErr(`${r.reason}${r.detail ? `: ${r.detail}` : ""}`, 400);
@@ -3661,6 +3697,7 @@ export default {
         });
         if (!r.ok) {
           if (r.reason === "not_found") return jsonErr("no such step-up", 404);
+          if (r.reason === "not_permitted") return jsonErr("you hold no deployApprove grant", 403);
           if (r.reason === "wrong_credential" || r.reason === "assertion_failed") {
             return jsonErr("the assertion did not verify for this action", 401);
           }

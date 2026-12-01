@@ -176,7 +176,7 @@ describe("claiming a fresh authority with a passkey and an attested workflow", (
     expect(res.status, await res.clone().text()).toBe(200);
     expect(((await res.json()) as { principal_id: string }).principal_id).toBe(deployer.principalId);
     expect((await authority().getPrincipalScopes(deployer.principalId)).sort()).toEqual(
-      ["authorityManage", "bridgeCert", "certMint", "sign:attestation", "sign:git"],
+      ["authorityManage", "bridgeCert", "certMint", "deployApprove", "sign:attestation", "sign:git"],
     );
     expect(await authority().hasAdministrator()).toBe(true);
   });

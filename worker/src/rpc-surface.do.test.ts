@@ -478,7 +478,18 @@ describe("rpc.capability.isolation — RPC surface is an allow-list, not an acci
       // request: a denial of service against one request. collectStepUp
       // needs the 32-byte device code, which only the requester holds, and
       // returns a public certificate for a key only the requester holds.
-    ).toBe(75);
+      //
+      // 75 → 76: grantCapabilityTo (notme-bdeeb5), the counterpart of
+      // revokeCapability, so deployApprove can be opted into after joining.
+      // It grants deployApprove and NOTHING else (POST_JOIN_GRANTABLE), to a
+      // principal that already exists. A stub holder names the grantor, so it
+      // can pass the canGrant check by naming an admin; what it gains is
+      // strictly less than createPrincipalWithCapabilities, already on this
+      // surface, which mints a principal holding any scopes. And what
+      // deployApprove gives is the right to approve one's OWN agents' deploys
+      // with a user-verified passkey: it certifies nothing without that
+      // human's authenticator (approveStepUp's bound, above).
+    ).toBe(76);
   });
 });
 

@@ -22,8 +22,30 @@ export const ADMIN_SCOPES = [
   "certMint",
   "sign:git",
   "sign:attestation",
+  "deployApprove",
 ] as const;
 
 export const PRIOR_ADMIN_SCOPES = ["bridgeCert", "authorityManage", "certMint"] as const;
 
 export const SIGNING_SCOPES = ["sign:git", "sign:attestation"] as const;
+
+/**
+ * Scopes the admin set gained after PRIOR_ADMIN_SCOPES, and the bead each
+ * came with. migrateAdminSigningScopes gives an existing deployer each one it
+ * has no row for, recorded as granted_by "migration:<bead>".
+ *
+ * deployApprove (notme-bdeeb5): the first deployer approves deploys, and
+ * canGrant's subset rule means nobody can grant it unless an admin holds it.
+ */
+export const ADMIN_SCOPE_MIGRATIONS: ReadonlyArray<{ scope: string; bead: string }> = [
+  { scope: "sign:git", bead: "notme-486e8a" },
+  { scope: "sign:attestation", bead: "notme-486e8a" },
+  { scope: "deployApprove", bead: "notme-bdeeb5" },
+];
+
+/**
+ * The only scopes POST /principals/:id/grant may add to someone who has
+ * already joined (notme-bdeeb5). Everything else arrives only through an
+ * invite, decided when the person is let in.
+ */
+export const POST_JOIN_GRANTABLE = ["deployApprove"] as const;

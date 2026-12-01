@@ -22,7 +22,14 @@ const fresh = (name: string) =>
 
 describe("the admin set includes the signing scopes", () => {
   it("ADMIN_SCOPES is the deployer's full set", () => {
-    expect([...ADMIN_SCOPES]).toEqual(["bridgeCert", "authorityManage", "certMint", "sign:git", "sign:attestation"]);
+    expect([...ADMIN_SCOPES]).toEqual([
+      "bridgeCert",
+      "authorityManage",
+      "certMint",
+      "sign:git",
+      "sign:attestation",
+      "deployApprove",
+    ]);
   });
 
   it("the first passkey user is granted it", async () => {
@@ -51,6 +58,20 @@ describe("existing admins are migrated, once, and a deliberate revocation sticks
     await stub.createPrincipalWithCapabilities("old-admin", ["bridgeCert", "authorityManage", "certMint"]);
     await stub.migrateAdminSigningScopes();
     expect((await stub.getPrincipalScopes("old-admin")).sort()).toEqual([...ADMIN_SCOPES].sort());
+    // Each migrated grant names the bead it came with.
+    const by = Object.fromEntries((await stub.listGrants("old-admin")).map((g: { scope: string; grantedBy: string | null }) => [g.scope, g.grantedBy]));
+    expect(by["sign:git"]).toBe("migration:notme-486e8a");
+    expect(by["deployApprove"]).toBe("migration:notme-bdeeb5");
+  });
+
+  it("does NOT re-grant deployApprove the admin revoked (notme-bdeeb5)", async () => {
+    const stub = fresh("revoked-deploy");
+    await stub.createPrincipalWithCapabilities("no-deploys", ["bridgeCert", "authorityManage", "certMint", "deployApprove"]);
+    await runInDurableObject(stub, (a) => {
+      revokeCapability((a as SigningAuthority)["ctx"].storage.sql, "no-deploys", "deployApprove", "no-deploys");
+    });
+    await stub.migrateAdminSigningScopes();
+    expect(await stub.getPrincipalScopes("no-deploys")).not.toContain("deployApprove");
   });
 
   it("does NOT re-grant a signing scope the admin revoked", async () => {

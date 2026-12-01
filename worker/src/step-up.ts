@@ -202,7 +202,51 @@ export function certSubjectId(cert: ExtensionSource): string | null {
 // ── Minting (D1, D3) ─────────────────────────────────────────────────────
 
 const STEP_UP = { name: "step-up", version: 1 } as const;
+const DEPLOY = { name: "deploy", version: 1 } as const;
 const STEP_UP_TTL_MS = 300_000;
+
+/** The action type `deploy/1` certifies (mint-path spec §6; ADR-024 D4). */
+export const DEPLOY_ACTION_TYPE = "deploy";
+
+/**
+ * The criteria a step-up certificate for this action type carries: `deploy/1`
+ * for a deploy, `step-up/1` for anything else. A verifier guarding a deploy
+ * asks for `deploy/1` and so refuses a generic step-up, and the reverse.
+ */
+export function stepUpCriteriaFor(type: string): "deploy/1" | "step-up/1" {
+  return type === DEPLOY_ACTION_TYPE ? "deploy/1" : "step-up/1";
+}
+
+/**
+ * ADR-024 D6's interim policy, until sigpol carries one: a deploy needs a
+ * user-verified approval no older than 300 s.
+ */
+export const DEPLOY_POLICY: StepUpPolicy = { method: "passkey-uv", maxAgeS: 300 };
+
+const DEPLOY_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const DEPLOY_ENVIRONMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const DEPLOY_REPO = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+
+/**
+ * What is wrong with a deploy's params, or null. Exactly `commit` (a full
+ * lowercase SHA-1 or SHA-256 object id: an abbreviation names whatever it
+ * later collides with), `environment`, and optionally `repo` ("owner/name").
+ * Nothing else: an extra key would be shown to the approver and signed over,
+ * but no verifier would know what it meant.
+ */
+export function deployParamsProblem(params: Record<string, string>): string | null {
+  for (const k of Object.keys(params)) {
+    if (k !== "commit" && k !== "environment" && k !== "repo") return `a deploy takes commit, environment and repo; not ${JSON.stringify(k.slice(0, 64))}`;
+  }
+  if (typeof params.commit !== "string" || !DEPLOY_COMMIT.test(params.commit)) {
+    return "a deploy's commit must be a full lowercase 40- or 64-character hex object id";
+  }
+  if (typeof params.environment !== "string" || !DEPLOY_ENVIRONMENT.test(params.environment)) {
+    return "a deploy's environment must be 1-64 characters of letters, digits, '.', '_' and '-'";
+  }
+  if (params.repo !== undefined && !DEPLOY_REPO.test(params.repo)) return "a deploy's repo must be owner/name";
+  return null;
+}
 
 /**
  * Mint a `step-up/1` certificate for the task signing certificate
@@ -230,6 +274,10 @@ export async function mintStepUpCert(
     extraExtensions?: Extension[];
   },
 ): Promise<string> {
+  if (opts.action.type === DEPLOY_ACTION_TYPE) {
+    const problem = deployParamsProblem(opts.action.params);
+    if (problem) throw new Error(problem);
+  }
   const task = new X509Certificate(taskSigningCertPem);
   const scope = certTaskScope(task);
   if (!scope) throw new Error("not a task certificate: no .1.9 task scope");
@@ -272,7 +320,7 @@ export async function mintStepUpCert(
       new Extension(OID_PRINCIPAL_KIND, false, derUtf8String("agent")),
       ...(san ? [new Extension("2.5.29.17", true, new Uint8Array(san.value))] : []),
       new Extension(OID_TASK_SCOPE, false, derTaskScopeBytes(scope.task, await actionDigest(opts.action))),
-      new Extension(OID_CRITERIA, false, encodeCriteria([STEP_UP])),
+      new Extension(OID_CRITERIA, false, encodeCriteria([opts.action.type === DEPLOY_ACTION_TYPE ? DEPLOY : STEP_UP])),
       new Extension(OID_APPROVAL, false, encodeApproval(opts.approval)),
       ...(opts.extraExtensions ?? []),
     ],
@@ -351,6 +399,10 @@ export function parseStepUpActionInput(v: unknown): StepUpActionInput {
   if (nonce.length < NONCE_MIN || nonce.length > NONCE_MAX) {
     return no(`action.nonce must be ${NONCE_MIN}-${NONCE_MAX} bytes`);
   }
+  if (o.type === DEPLOY_ACTION_TYPE) {
+    const problem = deployParamsProblem(params);
+    if (problem) return no(problem);
+  }
   return { ok: true, type: o.type, params, nonce };
 }
 
@@ -388,7 +440,8 @@ export async function checkStepUp(
   const c = checkCriteria(null, stepUp);
   if (!c.ok) return refuse(c.reason);
   const crit = readCriteria(stepUp);
-  if (!crit.present || !crit.ok || criteriaId(crit.list[0]!) !== "step-up/1") return refuse("not a step-up/1 certificate");
+  const expected = stepUpCriteriaFor(action.type);
+  if (!crit.present || !crit.ok || criteriaId(crit.list[0]!) !== expected) return refuse(`not a ${expected} certificate`);
 
   const taskSpki = new Uint8Array(taskCert.publicKey.rawData);
   if (hex(taskSpki) !== hex(new Uint8Array(stepUp.publicKey.rawData))) return refuse("step-up certifies a different key");
@@ -411,4 +464,22 @@ export async function checkStepUp(
     return refuse("action time is outside the step-up certificate's validity");
   }
   return { ok: true };
+}
+
+/**
+ * A verifier's whole check for a guarded deploy (D7 steps 2-4 under D6's
+ * interim policy): the action is a well-formed deploy, the certificate is
+ * `deploy/1`, and the approval is user-verified and at most 300 s old at
+ * `at`. As with checkStepUp, chains and epochs are the caller's.
+ */
+export async function checkDeploy(
+  taskCert: X509Certificate,
+  deployCert: X509Certificate,
+  action: StepUpAction,
+  at: Date,
+): Promise<StepUpVerdict> {
+  if (action.type !== DEPLOY_ACTION_TYPE) return { ok: false, reason: "not a deploy action" };
+  const problem = deployParamsProblem(action.params);
+  if (problem) return { ok: false, reason: problem };
+  return checkStepUp(taskCert, deployCert, action, DEPLOY_POLICY, at);
 }

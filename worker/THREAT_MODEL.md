@@ -165,6 +165,9 @@ An invite is a bearer way in: whoever holds the token gets the scopes it names, 
 | double issuance | approve twice, or collect twice | one approval per request (pending read + claim compare-and-swap); delivery spends the device code | `step-up.online.flow` |
 | injected page content | an agent puts markup in `params` to script the approver's page | every value is HTML-escaped and reaches the script only as a data attribute | `step-up.online.approver` |
 | request flood | open many requests to fill storage or a human's screen | route rate limit (`step-up-ip:`) and DO caps per network (16) and global (500), expired rows pruned on every start | `step-up.online.request` (per-network cap, with the route limiter unbound) |
+| deploy without the right | an agent puts a deploy in front of a human who was never allowed to approve deploys | a `deploy` request needs the approver to hold a LIVE `deployApprove` grant, checked at request and again after the assertion, before the claim; a grant revoked in between stops the mint (notme-bdeeb5) | `step-up.online.deploy` |
+| generic step-up passed off as a deploy | present a `step-up/1` (or a deploy for another commit) where a deploy is guarded | a deploy mints `deploy/1`, a verifier's `checkDeploy` demands `deploy/1`, a full commit id, `passkey-uv` and an approval at most 300 s old, and recomputes the action digest | `deploy.check.*` (`src/__tests__/step-up.test.ts`) |
+| quiet escalation through grants | an admin raises someone already inside to admin, minting or signing with one API call | `POST /principals/:id/grant` adds `deployApprove` and nothing else (`POST_JOIN_GRANTABLE`); the grantor needs live `authorityManage` and must hold the scope; every other power comes only with an invite; `deployApprove` is off by default on the invite form | `principals.grant`, `principals.grant.subset` |
 
 ### 9. credential vault — RETIRED, not a notme surface
 

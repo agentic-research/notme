@@ -33,3 +33,13 @@ describe("invite links carry the token in the fragment", () => {
     expect(loginPage).not.toMatch(/urlParams\.get\(\s*['"]t['"]\s*\)/);
   });
 });
+
+describe("the invite form offers deployApprove, off by default (notme-bdeeb5)", () => {
+  it("deployApprove is a checkbox that starts UNchecked: an admin opts each person in", () => {
+    const tag = /<input[^>]*value="deployApprove"[^>]*>/.exec(invitePage)?.[0];
+    expect(tag).toBeDefined();
+    expect(tag).not.toMatch(/\bchecked\b/);
+    expect(tag).not.toMatch(/\bdisabled\b/);
+    expect(tag).toMatch(/name="s"/);
+  });
+});

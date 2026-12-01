@@ -29,6 +29,9 @@ export const SCOPES = {
   CERT_MINT: "certMint",
   SIGN_GIT: "sign:git",
   SIGN_ATTESTATION: "sign:attestation",
+  // May approve an agent's deploy (deploy/1, mint-path spec §6). A right of
+  // the human at a passkey, never carried in a certificate.
+  DEPLOY_APPROVE: "deployApprove",
 } as const;
 
 export type ScopeName = (typeof SCOPES)[keyof typeof SCOPES];
