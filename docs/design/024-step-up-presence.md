@@ -246,6 +246,11 @@ A step-up whose `type` is `deploy` is a deploy approval:
   a well-formed deploy, the certificate is `deploy/1`, and the approval is
   `passkey-uv` and at most 300 s old (D6's interim policy). A `step-up/1`
   cannot stand in for a `deploy/1`, nor the reverse.
+- **its first consumer** is `task ship-prod` (`notme-d6c246`): right before
+  it deploys, it requests a `deploy/1` for HEAD to production from a fresh
+  task on the operator's enrolled machine, waits for the tap, verifies it
+  offline against the pinned root, and spends the serial (D8). The only
+  bypass is `ALLOW_UNAPPROVED='<reason>'`, which is logged.
 
 ## Composition with signet ADR-009
 

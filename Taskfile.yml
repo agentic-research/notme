@@ -649,7 +649,7 @@ tasks:
     # `task worker:rollback` (wrangler's previous deployment, ungated — the
     # emergency exit), then `task worker:verify`. The path that rolls back by
     # itself is ship → canary → pinned verify → worker:promote.
-    desc: "Full send: preflight → install → check → docs → deploy → converge → verify. NO auto-rollback: on failure run task worker:rollback"
+    desc: "Full send: preflight → install → check → docs → deploy approval (passkey) → deploy → converge → verify. NO auto-rollback: on failure run task worker:rollback"
     # First, so a stale live config fails in seconds, not after the check (notme-a3804c).
     deps: [worker:config-drift]
     vars:
@@ -661,6 +661,14 @@ tasks:
       - task: worker:install
       - task: worker:check
       - task: docs:check
+      # Last before the deploy, because the approval is good for 300 s
+      # (deploy/1, notme-d6c246): the owner taps a passkey for THIS commit
+      # to production, verified offline against the pinned root and spent.
+      - task: deploy:approve
+        vars:
+          ENVIRONMENT: production
+          COMMIT: "{{.HEAD_SHA}}"
+          ALLOW_UNAPPROVED: "{{.ALLOW_UNAPPROVED}}"
       - task: worker:deploy
       # Between deploy and verify, because a verify that runs during
       # convergence can pass against the build being replaced (notme-9f2f79).
@@ -678,6 +686,21 @@ tasks:
           SITE_BASE: https://notme.bot
           VERSION: ""
           EXPECT: ""
+
+  deploy:approve:
+    desc: "Require a deploy/1 approval (passkey tap) for COMMIT to ENVIRONMENT; ALLOW_UNAPPROVED='<reason>' bypasses and is logged"
+    # scripts/deploy-approval.ts holds the logic so it is testable without a
+    # Cloudflare account (deploy-approval.test.ts). Values go in as quoted
+    # ARGUMENTS, and the script refuses an override equal to an exported
+    # ALLOW_UNAPPROVED, as worker:promote does for ALLOW_UNVERIFIED.
+    deps: [deps:install]
+    cmds:
+      - >-
+        pnpm exec tsx scripts/deploy-approval.ts
+        --environment {{shellQuote (.ENVIRONMENT | default "")}}
+        --commit {{shellQuote (.COMMIT | default "")}}
+        --repo agentic-research/notme
+        --allow-unapproved {{shellQuote (.ALLOW_UNAPPROVED | default "")}}
 
   worker:build-local:
     desc: Bundle worker for local workerd

@@ -94,6 +94,15 @@ them.
    new `task-cert verify` (and later signet and LLO) refuses them with `tier
    carries criteria; the task names none`. Nothing breaks at deploy; recovery
    is `git pull` (mint reads `tier.pem` by default, no re-enrolment).
+   **Deploy note (deploy approval, notme-d6c246):** `ship-prod` now stops
+   right before `worker:deploy` and asks for a passkey tap approving that
+   exact commit to production (a `deploy/1`, verified offline against the root
+   `task-cert enroll` pinned, then spent). It needs an enrolled machine
+   (`task-cert enroll`). The FIRST production deploy of this code cannot be
+   approved, because production has no `/step-up` until it lands: run it as
+   `task ship-prod ALLOW_UNAPPROVED='first deploy of step-up to production'`
+   (logged to `.release-evidence/overrides.log`). Every deploy after that
+   taps.
    **Deploy note (binding v3):** leave `RENEWAL_BINDING_V3` off through canary
    and promote, and turn it on after 100%. Never roll back past this release
    with it on. A rollback is recoverable only within about 58 minutes; after
