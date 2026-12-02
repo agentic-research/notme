@@ -44,7 +44,7 @@ runs:
         set -euo pipefail
         url="https://github.com/go-task/task/releases/download/${TASK_VERSION}/task_linux_amd64.tar.gz"
         tmp="$(mktemp -d)"
-        curl -sSfL "$url" -o "$tmp/task.tar.gz"
+        curl -sSfL --retry 4 --retry-all-errors --retry-delay 3 "$url" -o "$tmp/task.tar.gz"
 
         # Verify BEFORE extracting. Extracting first and checking after would
         # already have written an unverified binary to disk.
